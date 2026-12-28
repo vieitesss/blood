@@ -2265,7 +2265,6 @@ typedef struct {
     FT_Library        ft;
     hb_buffer_t      *buf;
     MeasureFaceFile   sys_faces[UI_FACE_USER];
-    MeasureFaceFile   fallback;
     MeasureRegFace    reg_faces[MEASURE_REG_CAP];
     MeasureSizedFont  fonts[MEASURE_FONT_CAP];
     uint64_t          clock;
@@ -2359,10 +2358,6 @@ static bool ui_measure_ensure_init_locked(void) {
     ui_measure_fc_find(FC_FAMILY, "monospace", FC_WEIGHT_REGULAR, false, &g_measure.sys_faces[UI_FACE_MONO]);
     ui_measure_fc_find(FC_FAMILY, "sans-serif", FC_WEIGHT_LIGHT, false, &g_measure.sys_faces[UI_FACE_LIGHT]);
     ui_measure_fc_find(FC_FAMILY, "monospace", FC_WEIGHT_REGULAR, false, &g_measure.sys_faces[UI_FACE_TABULAR_MONO]);
-    if (!ui_measure_fc_find(FC_FAMILY, "DejaVu Sans", FC_WEIGHT_REGULAR, true, &g_measure.fallback) &&
-        !ui_measure_fc_find(FC_FAMILY, "Noto Sans", FC_WEIGHT_REGULAR, true, &g_measure.fallback)) {
-        g_measure.fallback = g_measure.sys_faces[0];
-    }
     if (!g_measure.sys_faces[0].set) {
         g_measure.failed = true;
         return false;
@@ -2572,18 +2567,11 @@ float ui_text_measure(
         if (!ff) ff = &g_measure.sys_faces[0];
     }
 
-    MeasureSizedFont *fb = ui_measure_get_sized_locked(&g_measure.fallback, px_q4);
     MeasureSizedFont *f = ui_measure_get_sized_locked(ff, px_q4);
     if (!f) {
         pthread_mutex_unlock(&g_measure_mu);
         return 0.0f;
     }
-    if (fb && (!fb->used || fb->px_q4 != px_q4 || fb->path_hash != g_measure.fallback.path_hash ||
-               fb->face_ix != g_measure.fallback.face_ix || strcmp(fb->path, g_measure.fallback.path) != 0)) {
-        fb = NULL;
-    }
-    if (fb == f) fb = NULL;
-
     hb_buffer_clear_contents(g_measure.buf);
     hb_buffer_add_utf8(g_measure.buf, (const char *)text, (int)text_len, 0, (int)text_len);
     hb_buffer_guess_segment_properties(g_measure.buf);
@@ -2593,12 +2581,10 @@ float ui_text_measure(
     const hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(g_measure.buf, &count);
     double w_px = 0.0;
     for (unsigned int i = 0; i < count; i++) {
-        if (info[i].codepoint == 0u && fb && fb->used) {
-            FT_UInt fg = FT_Get_Char_Index(fb->ft, ui_utf8_scalar_at(text, (uint32_t)text_len, info[i].cluster));
-            if (fg != 0u && FT_Load_Glyph(fb->ft, fg, FT_LOAD_DEFAULT | FT_LOAD_TARGET_LIGHT) == 0) {
-                w_px += (double)fb->ft->glyph->advance.x / 64.0;
-                continue;
-            }
+        if (info[i].codepoint == 0u) {
+            // The draw code picks a font for what this face lacks, so it also gives the width.
+            w_px = ui_text_line_width(ff->path, ff->face_ix, px_q4, text, (uint32_t)text_len);
+            break;
         }
         w_px += (double)pos[i].x_advance / 64.0;
     }
