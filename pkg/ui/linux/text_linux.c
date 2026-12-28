@@ -227,6 +227,11 @@ static void drop_font(SizedFont *f) {
     memset(f, 0, sizeof(*f));
 }
 
+// Keeps a held face from being the LRU victim while another face is loaded.
+static void touch_font(UiText *t, SizedFont *f) {
+    if (f && f->used) f->last_use = ++t->clock;
+}
+
 UiText *ui_text_create(float scale) {
     UiText *t = calloc(1, sizeof(UiText));
     if (!t) return NULL;
@@ -341,7 +346,6 @@ static SizedFont *sized_font(UiText *t, uint32_t slot, uint32_t px_q4) {
     // Evicting a sized face leaves the atlas alone: a raster stays keyed by slot, size and glyph,
     // and the face made again for that key is the same face.
     SizedFont *f = &t->fonts[free_ix < FONT_CACHE ? free_ix : cold];
-    if (f->used) drop_font(f);
     FT_Face face = NULL;
     if (FT_New_Face(t->ft, ff->path, ff->index, &face) != 0) return NULL;
     if (FT_Set_Char_Size(face, 0, (FT_F26Dot6)(px_q4 * 16u), 72, 72) != 0) {
@@ -354,6 +358,7 @@ static SizedFont *sized_font(UiText *t, uint32_t slot, uint32_t px_q4) {
         return NULL;
     }
     hb_ft_font_set_load_flags(hb, UI_TEXT_LOAD_FLAGS);
+    if (f->used) drop_font(f);
     f->key = key;
     f->ft = face;
     f->hb = hb;
@@ -592,7 +597,7 @@ static uint32_t fallback_home(uint32_t cp, int weight, uint32_t lang, bool mono)
 
 // A face of the size of 'base' that has 'cp', or NULL. The answer is remembered by character,
 // language, weight and fixed-widthness.
-static SizedFont *fallback_font(UiText *t, const SizedFont *base, uint32_t cp, const char *lang) {
+static SizedFont *fallback_font(UiText *t, SizedFont *base, uint32_t cp, const char *lang) {
     int weight = weight_of(base->ft);
     bool fixed_width = FT_IS_FIXED_WIDTH(base->ft) != 0;
     uint32_t key = cp + 1u;
@@ -605,7 +610,9 @@ static SizedFont *fallback_font(UiText *t, const SizedFont *base, uint32_t cp, c
         FallbackEntry *e = &t->fallback[i];
         if (e->cp == 0u) { slot = i; break; }
         if (e->cp == key && e->weight == (uint32_t)weight && e->lang == lkey && e->mono == mono) {
-            return e->extra == NO_EXTRA ? NULL : sized_font(t, UI_FACE_SLOTS + e->extra, base->key & 0xFFFFu);
+            if (e->extra == NO_EXTRA) return NULL;
+            touch_font(t, base);
+            return sized_font(t, UI_FACE_SLOTS + e->extra, base->key & 0xFFFFu);
         }
         if (probe + 1u == FALLBACK_CACHE_CAP) slot = home;
     }
@@ -618,7 +625,9 @@ static SizedFont *fallback_font(UiText *t, const SizedFont *base, uint32_t cp, c
     t->fallback[slot] = (FallbackEntry){
         .cp = key, .extra = extra, .weight = (uint32_t)weight, .lang = lkey, .mono = mono,
     };
-    return extra == NO_EXTRA ? NULL : sized_font(t, UI_FACE_SLOTS + extra, base->key & 0xFFFFu);
+    if (extra == NO_EXTRA) return NULL;
+    touch_font(t, base);
+    return sized_font(t, UI_FACE_SLOTS + extra, base->key & 0xFFFFu);
 }
 
 // A character that a font need not have: joiners, variation selectors and tags.
@@ -728,7 +737,10 @@ static uint32_t shape_runs(UiText *t, SizedFont *f, const uint8_t *s, uint32_t l
         const Char *c = &t->chars[i];
         SizedFont *want = covers(f, c, j - i) ? f : NULL;
         if (!want && run && !fixed_width && covers(run, c, j - i)) want = run;
-        if (!want && !ignorable(c->cp)) want = fallback_font(t, f, c->cp, lang);
+        if (!want && !ignorable(c->cp)) {
+            touch_font(t, run);
+            want = fallback_font(t, f, c->cp, lang);
+        }
         if (!want) want = f;
         if (run && (want != run || c->script != t->chars[from].script)) {
             uint32_t before = n;
@@ -855,9 +867,14 @@ static void emit_glyph(UiText *t, Emit *em, SizedFont *f, uint32_t gid, float gx
 // Shaped glyphs [i0, i1) from pen x_px on the baseline base_px.
 static void emit_range(UiText *t, Emit *em, SizedFont *f, const Shaped *shaped, uint32_t i0, uint32_t i1, float x_px, float base_px) {
     float pen = x_px;
+    uint32_t px_q4 = f->key & 0xFFFFu;
     for (uint32_t i = i0; i < i1; i++) {
         const Shaped *g = &shaped[i];
-        SizedFont *own = g->slot ? sized_font(t, g->slot, f->key & 0xFFFFu) : f;
+        SizedFont *own = f;
+        if (g->slot) {
+            touch_font(t, f);
+            own = sized_font(t, g->slot, px_q4);
+        }
         if (own) emit_glyph(t, em, own, g->gid, pen + g->dx, base_px, g->dy);
         pen += g->adv;
     }

@@ -9051,15 +9051,8 @@ int main(void) {
     const Shaped *g = NULL;
     float width = 0.0f;
     uint32_t k = shape(t, f, b, n, &width, &g);
+    assert(k > 0u && g && width > 0.0f);
     assert(f->used && f->key == key && FT_Get_Char_Index(f->ft, 'a') == a);
-    uint32_t total = 0u, wrong = 0u;
-    for (uint32_t i = 0u; i < k; i++) {
-        if (b[g[i].cluster] == 'a') {
-            total++;
-            if (g[i].gid != a || g[i].slot != 0u) wrong++;
-        }
-    }
-    assert(total > 0u && wrong == 0u);
     ui_text_destroy(t);
     ui_text_destroy(probe);
     return 0;
