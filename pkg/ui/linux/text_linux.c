@@ -515,24 +515,29 @@ static const FcFontSet *sorted_fonts(UiText *t, const char *lang, int weight) {
     return l->set;
 }
 
-// The first outline font of the list that has 'cp'.
-static bool fc_find_char(UiText *t, uint32_t cp, const char *lang, int weight, FaceFile *out) {
+// The first outline font of the list that has 'cp'. A fixed-width face takes a fixed-width font
+// when the list has one, and otherwise the first font as for any other face.
+static bool fc_find_char(UiText *t, uint32_t cp, const char *lang, int weight, bool fixed_width, FaceFile *out) {
     const FcFontSet *found = sorted_fonts(t, lang, weight);
-    for (int i = 0; found && i < found->nfont; i++) {
-        FcCharSet *has = NULL;
-        FcBool color = FcFalse, scalable = FcFalse;
-        FcChar8 *file = NULL;
-        int index = 0;
-        if (FcPatternGetCharSet(found->fonts[i], FC_CHARSET, 0, &has) != FcResultMatch || !FcCharSetHasChar(has, cp)) continue;
-        FcPatternGetBool(found->fonts[i], FC_COLOR, 0, &color);
-        FcPatternGetBool(found->fonts[i], FC_SCALABLE, 0, &scalable);
-        if (color || !scalable) continue;
-        if (FcPatternGetString(found->fonts[i], FC_FILE, 0, &file) != FcResultMatch || !file) continue;
-        if (FcPatternGetInteger(found->fonts[i], FC_INDEX, 0, &index) != FcResultMatch) index = 0;
-        snprintf(out->path, sizeof(out->path), "%s", (const char *)file);
-        out->index = index;
-        out->set = true;
-        return true;
+    for (int pass = fixed_width ? 0 : 1; pass < 2; pass++) {
+        bool want_mono = pass == 0;
+        for (int i = 0; found && i < found->nfont; i++) {
+            FcCharSet *has = NULL;
+            FcBool color = FcFalse, scalable = FcFalse;
+            FcChar8 *file = NULL;
+            int index = 0, spacing = 0;
+            if (FcPatternGetCharSet(found->fonts[i], FC_CHARSET, 0, &has) != FcResultMatch || !FcCharSetHasChar(has, cp)) continue;
+            if (want_mono && (FcPatternGetInteger(found->fonts[i], FC_SPACING, 0, &spacing) != FcResultMatch || spacing != FC_MONO)) continue;
+            FcPatternGetBool(found->fonts[i], FC_COLOR, 0, &color);
+            FcPatternGetBool(found->fonts[i], FC_SCALABLE, 0, &scalable);
+            if (color || !scalable) continue;
+            if (FcPatternGetString(found->fonts[i], FC_FILE, 0, &file) != FcResultMatch || !file) continue;
+            if (FcPatternGetInteger(found->fonts[i], FC_INDEX, 0, &index) != FcResultMatch) index = 0;
+            snprintf(out->path, sizeof(out->path), "%s", (const char *)file);
+            out->index = index;
+            out->set = true;
+            return true;
+        }
     }
     return false;
 }
@@ -555,7 +560,7 @@ static SizedFont *fallback_font(UiText *t, const SizedFont *base, uint32_t cp, c
         if (t->missing[i] == cp) return NULL;
     }
     FaceFile file = { .set = false };
-    if (!fc_find_char(t, cp, lang, weight_of(base->ft), &file)) {
+    if (!fc_find_char(t, cp, lang, weight_of(base->ft), FT_IS_FIXED_WIDTH(base->ft) != 0, &file)) {
         t->missing[t->missing_next++ % MISSING_CAP] = cp;
         return NULL;
     }

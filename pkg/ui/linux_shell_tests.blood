@@ -8595,3 +8595,105 @@ int main(void) {
         assert ran.status is .Code(0)
     }
 }
+
+test "Linux text takes a fixed-width fallback for a glyph a fixed-width face lacks" {
+    if std.os.target_os() != 0 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let probe = r##"#include <assert.h>
+#include <math.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <string.h>
+#include <strings.h>
+#include <fontconfig/fontconfig.h>
+#include <ft2build.h>
+#include FT_FREETYPE_H
+#include "pkg/ui/linux/ui_linux.h"
+
+// An installed fixed-width face of the named family that lacks 'cp'.
+static bool fixed_face_lacking(const char *family, uint32_t cp, char *path, size_t cap, int *index) {
+    FcPattern *pat = FcPatternCreate();
+    if (!pat) return false;
+    FcPatternAddString(pat, FC_FAMILY, (const FcChar8 *)family);
+    FcPatternAddInteger(pat, FC_WEIGHT, FC_WEIGHT_REGULAR);
+    FcConfigSubstitute(NULL, pat, FcMatchPattern);
+    FcDefaultSubstitute(pat);
+    FcResult res = FcResultNoMatch;
+    FcPattern *m = FcFontMatch(NULL, pat, &res);
+    FcPatternDestroy(pat);
+    if (!m) return false;
+    FcChar8 *fam = NULL, *file = NULL;
+    int ix = 0;
+    bool ok = FcPatternGetString(m, FC_FAMILY, 0, &fam) == FcResultMatch && fam &&
+        strcasecmp((const char *)fam, family) == 0 &&
+        FcPatternGetString(m, FC_FILE, 0, &file) == FcResultMatch && file &&
+        strlen((const char *)file) < cap;
+    if (ok && FcPatternGetInteger(m, FC_INDEX, 0, &ix) != FcResultMatch) ix = 0;
+    if (ok) snprintf(path, cap, "%s", (const char *)file);
+    FcPatternDestroy(m);
+    if (!ok) return false;
+    FT_Library ft = NULL;
+    if (FT_Init_FreeType(&ft) != 0) return false;
+    FT_Face face = NULL;
+    if (FT_New_Face(ft, path, ix, &face) == 0) {
+        ok = FT_IS_FIXED_WIDTH(face) && FT_Get_Char_Index(face, cp) == 0u;
+        FT_Done_Face(face);
+    } else ok = false;
+    FT_Done_FreeType(ft);
+    if (ok) *index = ix;
+    return ok;
+}
+
+// The first fixed-width font Fontconfig sorts for sans-serif that has 'cp'.
+static bool mono_fallback(uint32_t cp, char *path, size_t cap, int *index) {
+    FcPattern *pat = FcPatternCreate();
+    if (!pat) return false;
+    FcPatternAddString(pat, FC_FAMILY, (const FcChar8 *)"sans-serif");
+    FcPatternAddInteger(pat, FC_WEIGHT, FC_WEIGHT_REGULAR);
+    FcConfigSubstitute(NULL, pat, FcMatchPattern);
+    FcDefaultSubstitute(pat);
+    FcResult res = FcResultNoMatch;
+    FcFontSet *set = FcFontSort(NULL, pat, FcFalse, NULL, &res);
+    FcPatternDestroy(pat);
+    if (!set) return false;
+    bool found = false;
+    for (int i = 0; i < set->nfont && !found; i++) {
+        FcCharSet *has = NULL;
+        FcBool color = FcFalse, scalable = FcFalse;
+        FcChar8 *file = NULL;
+        int ix = 0, spacing = 0;
+        if (FcPatternGetCharSet(set->fonts[i], FC_CHARSET, 0, &has) != FcResultMatch || !FcCharSetHasChar(has, cp)) continue;
+        FcPatternGetBool(set->fonts[i], FC_COLOR, 0, &color);
+        FcPatternGetBool(set->fonts[i], FC_SCALABLE, 0, &scalable);
+        if (color || !scalable) continue;
+        if (FcPatternGetInteger(set->fonts[i], FC_SPACING, 0, &spacing) != FcResultMatch || spacing != FC_MONO) continue;
+        if (FcPatternGetString(set->fonts[i], FC_FILE, 0, &file) != FcResultMatch || !file || strlen((const char *)file) >= cap) continue;
+        if (FcPatternGetInteger(set->fonts[i], FC_INDEX, 0, &ix) != FcResultMatch) ix = 0;
+        snprintf(path, cap, "%s", (const char *)file);
+        *index = ix;
+        found = true;
+    }
+    FcFontSetDestroy(set);
+    return found;
+}
+
+int main(void) {
+    FcInit();
+    const uint32_t cp = 0x273Bu;
+    char base[1024], mono[1024];
+    int base_ix = 0, mono_ix = 0;
+    if (!fixed_face_lacking("Terminess Nerd Font Mono", cp, base, sizeof(base), &base_ix)) return 0;
+    if (!mono_fallback(cp, mono, sizeof(mono), &mono_ix)) return 0;
+    const uint32_t px_q4 = 80u;
+    const uint8_t glyph[3] = { 0xe2, 0x9c, 0xbb };
+    float cell = ui_text_line_width(mono, mono_ix, px_q4, (const uint8_t *)"M", 1u);
+    float fallback = ui_text_line_width(base, base_ix, px_q4, glyph, 3u);
+    assert(cell > 0.0f);
+    assert(fabsf(fallback - cell) < 0.01f);
+    return 0;
+}
+"##
+        let .Some(ran) = run_gpu_probe(probe)? else { return }
+        assert ran.status is .Code(0)
+    }
+}
