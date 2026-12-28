@@ -5465,6 +5465,31 @@ priv fn run_gpu_probe(probe: str) -> Option<std.sys.Output>
     .Some(run([bin])?)
 }
 
+priv fn run_text_probe(probe: str) -> Option<std.sys.Output>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError }
+{
+    let cf = run(["pkg-config", "--cflags", "freetype2", "harfbuzz", "fontconfig"])?
+    let lf = run(["pkg-config", "--libs", "freetype2", "harfbuzz", "fontconfig"])?
+    if !(cf.status is std.sys.Exit.Code { code: 0 }) || !(lf.status is std.sys.Exit.Code { code: 0 }) {
+        return .None
+    }
+    let td = std.r#test.TempDir.with_prefix("ui_linux_text")?
+    defer std.r#test.TempDir.close_quiet(move td)
+    let src = td.join("text.c")?
+    let bin = td.join("text.bin")?
+    std.sys.write_text(src, probe)?
+    let argv: Vec<str> = [cc_bin(), "-std=c23", "-D_POSIX_C_SOURCE=200809L", "-Wall", "-Wextra", "-Wshadow", "-Werror", "-I.", "-Ipkg/ui/linux", "-Ipkg/ui/mac"]
+    for f in std.text.split_whitespace(cf.stdout) { argv.push(f.clone()) }
+    argv.push(src)
+    for f in std.text.split_whitespace(lf.stdout) { argv.push(f.clone()) }
+    argv.push("-lm")
+    argv.push("-o")
+    argv.push(bin.clone())
+    let built = run(argv)?
+    assert_built(built)
+    .Some(run([bin])?)
+}
+
 test "closing one of two Linux windows keeps the wgpu instance the other still presents with" {
     if std.os.target_os() != 0 { return }
     provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
@@ -8694,6 +8719,282 @@ int main(void) {
 }
 "##
         let .Some(ran) = run_gpu_probe(probe)? else { return }
+        assert ran.status is .Code(0)
+    }
+}
+
+test "Linux text keeps right-to-left run order" {
+    if std.os.target_os() != 0 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let probe = r##"#include <assert.h>
+#include <string.h>
+#include "pkg/ui/linux/text_linux.c"
+
+static void assert_descending(const Shaped *g, uint32_t n) {
+    assert(n > 0u);
+    for (uint32_t i = 1u; i < n; i++) assert(g[i].cluster <= g[i - 1u].cluster);
+}
+
+int main(void) {
+    UiText *t = ui_text_create(1.0f);
+    assert(t);
+    SizedFont *f = get_font(t, 0u, 16u * 12u);
+    assert(f);
+    const Shaped *g = NULL;
+    float w = 0.0f;
+    const char *arabic = "\xD9\x85\xD8\xB1\xD8\xAD\xD8\xA8\xD8\xA7 \xD8\xA8\xD9\x83";
+    uint32_t n = shape(t, f, (const uint8_t *)arabic, (uint32_t)strlen(arabic), &w, &g);
+    assert_descending(g, n);
+    assert(g[0].cluster == 13u && g[n - 1u].cluster == 0u);
+    const char *hebrew = "\xD7\x90\xD7\x91 \xD7\x92\xD7\x93 \xE2\x9C\x93 \xD7\x94\xD7\x95";
+    n = shape(t, f, (const uint8_t *)hebrew, (uint32_t)strlen(hebrew), &w, &g);
+    assert_descending(g, n);
+    assert(g[0].cluster == 16u && g[n - 1u].cluster == 0u);
+    ui_text_destroy(t);
+    return 0;
+}
+"##
+        let .Some(ran) = run_text_probe(probe)? else { return }
+        assert ran.status is .Code(0)
+    }
+}
+
+test "Linux text measurement keeps the drawn width after many fallback faces" {
+    if std.os.target_os() != 0 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let probe = r##"#define _POSIX_C_SOURCE 200809L
+#include <assert.h>
+#include <stddef.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include "pkg/ui/linux/wgpu_linux.c"
+
+static const uint32_t cps[] = { 0x376,0x536,0x601,0x704,0x782,0x7C1,0x800,0x846,0x903,0x965,0xA06,0xA8B,0xB02,0xB87,0xBAA,0xC05,0xC83,0xD01,0xD86,0xE04,0xE82,0xF00,0x1003,0x10A4,0x1106,0x1202,0x13A6,0x1401,0x1685,0x16A1,0x1703,0x1726,0x1742,0x1765,0x1781,0x1806,0x1902,0x1956,0x1980,0x1A05,0x1A21,0x1AC2,0x1B01,0x1B86,0x1BC5,0x1C04,0x1C51,0x20D4,0x20DB,0x20E2,0x211A,0x216E,0x21B4,0x2795,0x2C03,0x2C81,0x2D30,0x4DBA,0xA001,0xA4D1,0xA502,0xA6A6,0xA804,0xA843,0xA882,0xA900,0xA931,0xA985,0xAA03,0xAA81 };
+
+static float measure_serif(int fill) {
+    UiText *t = ui_text_create(1.0f);
+    if (!t) return 0.0f;
+    if (fill) {
+        static uint8_t b[1024];
+        uint32_t n = 0u;
+        for (unsigned i = 0u; i < sizeof cps / sizeof *cps; i++) {
+            uint32_t c = cps[i];
+            if (c < 0x800u) { b[n++] = (uint8_t)(0xC0u | (c >> 6)); }
+            else { b[n++] = (uint8_t)(0xE0u | (c >> 12)); b[n++] = (uint8_t)(0x80u | ((c >> 6) & 63u)); }
+            b[n++] = (uint8_t)(0x80u | (c & 63u));
+            b[n++] = ' ';
+        }
+        float line = ui_text_measure(t, 1.0f, b, n, 12.0f, 0u, NULL, 0u);
+        if (!(line > 0.0f)) { ui_text_destroy(t); return 0.0f; }
+    }
+    const uint8_t s[] = "abc\xE4\xB8\xAD";
+    float w = ui_text_measure(t, 1.0f, s, 6u, 12.0f, 0u, (const uint8_t *)"serif", 5u);
+    ui_text_destroy(t);
+    return w;
+}
+
+int main(void) {
+    int fds[2];
+    assert(pipe(fds) == 0);
+    for (int k = 0; k < 2; k++) {
+        pid_t pid = fork();
+        assert(pid >= 0);
+        if (pid == 0) {
+            close(fds[0]);
+            float w = measure_serif(k);
+            if (write(fds[1], &w, sizeof w) != (ssize_t)sizeof w) _exit(3);
+            _exit(0);
+        }
+    }
+    close(fds[1]);
+    float got[2] = { 0.0f, 0.0f };
+    size_t off = 0u;
+    while (off < sizeof got) {
+        ssize_t r = read(fds[0], (uint8_t *)got + off, sizeof got - off);
+        assert(r > 0);
+        off += (size_t)r;
+    }
+    close(fds[0]);
+    for (int k = 0; k < 2; k++) {
+        int st = 0;
+        assert(wait(&st) == 1);
+        assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    }
+    assert(got[0] > 0.0f);
+    assert(got[1] == got[0]);
+    return 0;
+}
+"##
+        let .Some(ran) = run_gpu_probe(probe)? else { return }
+        assert ran.status is .Code(0)
+    }
+}
+
+test "Linux text remembers fallback choices so a repeated line asks Fontconfig nothing" {
+    if std.os.target_os() != 0 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let probe = r##"#include <assert.h>
+#include <fontconfig/fontconfig.h>
+static unsigned long g_has;
+static FcBool counted_has(const FcCharSet *c, FcChar32 u) { g_has++; return (FcCharSetHasChar)(c, u); }
+#define FcCharSetHasChar counted_has
+#include "pkg/ui/linux/text_linux.c"
+
+static GlyphInst out[1 << 14];
+static ClipRect clips[8];
+
+static void shape_line(UiText *t, const uint8_t *b, uint32_t len) {
+    TextRun r;
+    memset(&r, 0, sizeof r);
+    r.rect = (blood_f32x4){ 0, 0, 100000, 40 };
+    r.byte_len = len;
+    r.size_milli = 16u * 12u;
+    r.rgba[3] = 255;
+    uint32_t cc = 0u;
+    (void)ui_text_shape_band(t, &r, 1u, b, len, false, out, 0u, 1u << 14, clips, &cc, 8u, 0u, -1);
+}
+
+int main(void) {
+    static uint8_t b[1024];
+    for (int distinct = 32; distinct <= 33; distinct++) {
+        uint32_t len = 0u;
+        while (len < 640u) {
+            for (int k = 0; k < distinct; k++) {
+                uint32_t c = 0x3FF00u + (uint32_t)k;
+                b[len++] = (uint8_t)(0xF0u | (c >> 18));
+                b[len++] = (uint8_t)(0x80u | ((c >> 12) & 63u));
+                b[len++] = (uint8_t)(0x80u | ((c >> 6) & 63u));
+                b[len++] = (uint8_t)(0x80u | (c & 63u));
+            }
+        }
+        UiText *t = ui_text_create(1.0f);
+        assert(t);
+        shape_line(t, b, len);
+        unsigned long before = g_has;
+        shape_line(t, b, len);
+        assert(g_has == before);
+        ui_text_destroy(t);
+    }
+    static const uint8_t han[] = { 0xE4, 0xB8, 0xAD, 0xE6, 0x96, 0x87 };
+    static uint8_t mixed[600];
+    for (int i = 0; i < 100; i++) memcpy(mixed + i * 6, han, sizeof han);
+    UiText *t = ui_text_create(1.0f);
+    assert(t);
+    shape_line(t, mixed, sizeof mixed);
+    unsigned long before = g_has;
+    shape_line(t, mixed, sizeof mixed);
+    assert(g_has == before);
+    ui_text_destroy(t);
+    return 0;
+}
+"##
+        let .Some(ran) = run_text_probe(probe)? else { return }
+        assert ran.status is .Code(0)
+    }
+}
+
+test "Linux text fixed-width fallback does not depend on the previous character" {
+    if std.os.target_os() != 0 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let probe = r##"#include <assert.h>
+#include <math.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <string.h>
+#include <strings.h>
+#include <fontconfig/fontconfig.h>
+#include <ft2build.h>
+#include FT_FREETYPE_H
+#include "pkg/ui/linux/text_linux.c"
+
+static bool find_base(char *path, size_t cap, int *index) {
+    FcPattern *pat = FcPatternCreate();
+    if (!pat) return false;
+    FcPatternAddString(pat, FC_FAMILY, (const FcChar8 *)"Terminess Nerd Font Mono");
+    FcPatternAddInteger(pat, FC_WEIGHT, FC_WEIGHT_REGULAR);
+    FcConfigSubstitute(NULL, pat, FcMatchPattern);
+    FcDefaultSubstitute(pat);
+    FcResult res = FcResultNoMatch;
+    FcPattern *m = FcFontMatch(NULL, pat, &res);
+    FcPatternDestroy(pat);
+    if (!m) return false;
+    FcChar8 *fam = NULL, *file = NULL;
+    int ix = 0;
+    bool ok = FcPatternGetString(m, FC_FAMILY, 0, &fam) == FcResultMatch && fam &&
+        strcasecmp((const char *)fam, "Terminess Nerd Font Mono") == 0 &&
+        FcPatternGetString(m, FC_FILE, 0, &file) == FcResultMatch && file &&
+        strlen((const char *)file) < cap;
+    if (ok) snprintf(path, cap, "%s", (const char *)file);
+    if (ok && FcPatternGetInteger(m, FC_INDEX, 0, &ix) != FcResultMatch) ix = 0;
+    FcPatternDestroy(m);
+    if (!ok) return false;
+    FT_Library ft = NULL;
+    FT_Face face = NULL;
+    ok = FT_Init_FreeType(&ft) == 0 && FT_New_Face(ft, path, ix, &face) == 0;
+    if (ok) {
+        ok = FT_IS_FIXED_WIDTH(face) && FT_Get_Char_Index(face, 0x4E2Du) == 0u && FT_Get_Char_Index(face, 0x23BFu) == 0u;
+        FT_Done_Face(face);
+    }
+    if (ft) FT_Done_FreeType(ft);
+    if (ok) *index = ix;
+    return ok;
+}
+
+int main(void) {
+    FcInit();
+    char base[1024];
+    int base_ix = 0;
+    if (!find_base(base, sizeof base, &base_ix)) return 0;
+    const uint32_t px_q4 = 80u;
+    const uint8_t zh[3] = { 0xE4, 0xB8, 0xAD };
+    const uint8_t br[3] = { 0xE2, 0x8E, 0xBF };
+    const uint8_t both[6] = { 0xE4, 0xB8, 0xAD, 0xE2, 0x8E, 0xBF };
+    float w_zh = ui_text_line_width(base, base_ix, px_q4, zh, 3u);
+    float w_br = ui_text_line_width(base, base_ix, px_q4, br, 3u);
+    float w_both = ui_text_line_width(base, base_ix, px_q4, both, 6u);
+    assert(w_zh > 0.0f && w_br > 0.0f);
+    assert(fabsf(w_both - (w_zh + w_br)) < 0.01f);
+    return 0;
+}
+"##
+        let .Some(ran) = run_text_probe(probe)? else { return }
+        assert ran.status is .Code(0)
+    }
+}
+
+test "Linux text keeps the last glyph of a line at the glyph cap" {
+    if std.os.target_os() != 0 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let probe = r##"#include <assert.h>
+#include <string.h>
+#include "pkg/ui/linux/text_linux.c"
+
+static GlyphInst out[1 << 14];
+static ClipRect clips[8];
+
+int main(void) {
+    static uint8_t b[4097];
+    memset(b, 'a', sizeof b);
+    for (uint32_t len = 4095u; len <= 4097u; len++) {
+        UiText *t = ui_text_create(1.0f);
+        assert(t);
+        TextRun r;
+        memset(&r, 0, sizeof r);
+        r.rect = (blood_f32x4){ 0, 0, 1e6f, 40 };
+        r.byte_len = len;
+        r.size_milli = 16u * 12u;
+        r.rgba[3] = 255;
+        uint32_t cc = 0u;
+        uint32_t got = ui_text_shape_band(t, &r, 1u, b, len, false, out, 0u, 1u << 14, clips, &cc, 8u, 0u, -1);
+        uint32_t want = len < 4096u ? len : 4096u;
+        assert(got == want);
+        ui_text_destroy(t);
+    }
+    return 0;
+}
+"##
+        let .Some(ran) = run_text_probe(probe)? else { return }
         assert ran.status is .Code(0)
     }
 }
