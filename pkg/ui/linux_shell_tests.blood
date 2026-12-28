@@ -9001,3 +9001,71 @@ int main(void) {
         assert ran.status is .Code(0)
     }
 }
+
+test "Linux text keeps the held face while a line uses many fallback faces" {
+    if std.os.target_os() != 0 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let probe = r##"#define _POSIX_C_SOURCE 200809L
+#include <assert.h>
+#include <stddef.h>
+#include <string.h>
+#include "pkg/ui/linux/text_linux.c"
+
+int main(void) {
+    FcInit();
+    UiText *t = ui_text_create(1.0f), *probe = ui_text_create(1.0f);
+    assert(t && probe);
+    SizedFont *f = get_font(t, 0u, 16u * 12u), *pf = get_font(probe, 0u, 16u * 12u);
+    assert(f && pf);
+    static uint8_t b[8192];
+    uint32_t n = 0u, seen = 0u;
+    int w = weight_of(pf->ft);
+    b[n++] = 'a';
+    for (uint32_t c = 0xA0u; c < 0x20000u && seen < 400u; c++) {
+        if ((c >= 0xD800u && c < 0xF900u) || FT_Get_Char_Index(pf->ft, c)) continue;
+        FaceFile ff = { 0 };
+        if (!fc_find_char(probe, c, "", w, false, &ff)) continue;
+        uint32_t before = probe->extra_count;
+        extra_slot(probe, ff.path, ff.index);
+        if (probe->extra_count == before) continue;
+        seen++;
+        if (c < 0x800u) {
+            b[n++] = (uint8_t)(0xC0u | (c >> 6));
+        } else if (c < 0x10000u) {
+            b[n++] = (uint8_t)(0xE0u | (c >> 12));
+            b[n++] = (uint8_t)(0x80u | ((c >> 6) & 63u));
+        } else {
+            b[n++] = (uint8_t)(0xF0u | (c >> 18));
+            b[n++] = (uint8_t)(0x80u | ((c >> 12) & 63u));
+            b[n++] = (uint8_t)(0x80u | ((c >> 6) & 63u));
+        }
+        b[n++] = (uint8_t)(0x80u | (c & 63u));
+        b[n++] = 'a';
+    }
+    if (seen <= FONT_CACHE + 16u) {
+        ui_text_destroy(t);
+        ui_text_destroy(probe);
+        return 0;
+    }
+    uint32_t key = f->key, a = FT_Get_Char_Index(f->ft, 'a');
+    const Shaped *g = NULL;
+    float width = 0.0f;
+    uint32_t k = shape(t, f, b, n, &width, &g);
+    assert(f->used && f->key == key && FT_Get_Char_Index(f->ft, 'a') == a);
+    uint32_t total = 0u, wrong = 0u;
+    for (uint32_t i = 0u; i < k; i++) {
+        if (b[g[i].cluster] == 'a') {
+            total++;
+            if (g[i].gid != a || g[i].slot != 0u) wrong++;
+        }
+    }
+    assert(total > 0u && wrong == 0u);
+    ui_text_destroy(t);
+    ui_text_destroy(probe);
+    return 0;
+}
+"##
+        let .Some(ran) = run_text_probe(probe)? else { return }
+        assert ran.status is .Code(0)
+    }
+}
