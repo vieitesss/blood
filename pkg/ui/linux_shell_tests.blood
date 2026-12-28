@@ -8818,7 +8818,7 @@ int main(void) {
     close(fds[0]);
     for (int k = 0; k < 2; k++) {
         int st = 0;
-        assert(wait(&st) == 1);
+        assert(wait(&st) > 0);
         assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
     }
     assert(got[0] > 0.0f);
@@ -8963,7 +8963,7 @@ int main(void) {
     }
 }
 
-test "Linux text keeps the last glyph of a line at the glyph cap" {
+test "Linux text keeps every glyph of a line longer than its first tables" {
     if std.os.target_os() != 0 { return }
     provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
         let probe = r##"#include <assert.h>
@@ -8974,20 +8974,23 @@ static GlyphInst out[1 << 14];
 static ClipRect clips[8];
 
 int main(void) {
-    static uint8_t b[4097];
-    memset(b, 'a', sizeof b);
-    for (uint32_t len = 4095u; len <= 4097u; len++) {
+    // Letters the face has, then Chinese ones that a fallback font draws.
+    static uint8_t b[2][30000];
+    memset(b[0], 'a', sizeof b[0]);
+    for (uint32_t i = 0; i < sizeof b[1]; i += 3u) memcpy(b[1] + i, "\xe8\x8b\xb9", 3u);
+    const uint32_t counts[4] = { 4095u, 4096u, 4097u, 10000u };
+    for (uint32_t i = 0; i < 8u; i++) {
+        uint32_t want = counts[i & 3u], wide = i >> 2;
         UiText *t = ui_text_create(1.0f);
         assert(t);
         TextRun r;
         memset(&r, 0, sizeof r);
         r.rect = (blood_f32x4){ 0, 0, 1e6f, 40 };
-        r.byte_len = len;
+        r.byte_len = wide ? want * 3u : want;
         r.size_milli = 16u * 12u;
         r.rgba[3] = 255;
         uint32_t cc = 0u;
-        uint32_t got = ui_text_shape_band(t, &r, 1u, b, len, false, out, 0u, 1u << 14, clips, &cc, 8u, 0u, -1);
-        uint32_t want = len < 4096u ? len : 4096u;
+        uint32_t got = ui_text_shape_band(t, &r, 1u, b[wide], r.byte_len, false, out, 0u, 1u << 14, clips, &cc, 8u, 0u, -1);
         assert(got == want);
         ui_text_destroy(t);
     }
