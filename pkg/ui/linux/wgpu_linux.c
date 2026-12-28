@@ -2412,6 +2412,7 @@ static MeasureSizedFont *ui_measure_get_sized_locked(const MeasureFaceFile *ff, 
         FT_Done_Face(ft_face);
         return NULL;
     }
+    hb_ft_font_set_load_flags(hb, UI_TEXT_LOAD_FLAGS);
     memcpy(slot->path, ff->path, sizeof(slot->path));
     slot->path_hash = ff->path_hash;
     slot->face_ix = ff->face_ix;

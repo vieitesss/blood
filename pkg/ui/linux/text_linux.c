@@ -339,6 +339,7 @@ static SizedFont *sized_font(UiText *t, uint32_t slot, uint32_t px_q4) {
         FT_Done_Face(face);
         return NULL;
     }
+    hb_ft_font_set_load_flags(hb, UI_TEXT_LOAD_FLAGS);
     f->key = key;
     f->ft = face;
     f->hb = hb;
@@ -352,7 +353,7 @@ static SizedFont *sized_font(UiText *t, uint32_t slot, uint32_t px_q4) {
     }
     if (!(cap_px > 0.0f)) {
         FT_UInt h_gid = FT_Get_Char_Index(face, 'H');
-        if (h_gid != 0u && FT_Load_Glyph(face, h_gid, FT_LOAD_DEFAULT | FT_LOAD_TARGET_LIGHT) == 0) {
+        if (h_gid != 0u && FT_Load_Glyph(face, h_gid, UI_TEXT_LOAD_FLAGS) == 0) {
             if (face->glyph->metrics.horiBearingY > 0) {
                 cap_px = (float)face->glyph->metrics.horiBearingY / 64.0f;
             } else if (face->glyph->metrics.height > 0) {
@@ -391,7 +392,7 @@ static const GlyphEntry *raster(UiText *t, SizedFont *f, uint32_t gid, uint32_t 
 
     FT_Vector delta = { (FT_Pos)(subbin * 16u), 0 };
     FT_Set_Transform(f->ft, NULL, &delta);
-    FT_Error err = FT_Load_Glyph(f->ft, gid, FT_LOAD_DEFAULT | FT_LOAD_TARGET_LIGHT);
+    FT_Error err = FT_Load_Glyph(f->ft, gid, UI_TEXT_LOAD_FLAGS);
     if (!err) err = FT_Render_Glyph(f->ft->glyph, FT_RENDER_MODE_NORMAL);
     FT_Set_Transform(f->ft, NULL, NULL);
     const FT_Bitmap *bm = &f->ft->glyph->bitmap;
@@ -787,7 +788,7 @@ static void emit_line(UiText *t, Emit *em, SizedFont *f, const uint8_t *s, uint3
         // Too wide: as many glyphs as fit beside an ellipsis, then the ellipsis.
         float ell_adv = 0.0f;
         ell = FT_Get_Char_Index(f->ft, 0x2026u);
-        if (ell && FT_Load_Glyph(f->ft, ell, FT_LOAD_DEFAULT | FT_LOAD_TARGET_LIGHT) == 0) ell_adv = (float)f->ft->glyph->advance.x / 64.0f;
+        if (ell && FT_Load_Glyph(f->ft, ell, UI_TEXT_LOAD_FLAGS) == 0) ell_adv = (float)f->ft->glyph->advance.x / 64.0f;
         float w = 0.0f;
         keep = 0;
         while (keep < n && w + shaped[keep].adv <= box_w - ell_adv) w += shaped[keep++].adv;

@@ -8509,3 +8509,89 @@ int main(void) {
         assert ran.status is .Code(0)
     }
 }
+
+test "Linux text draws a letter at 14 and 16 pixels with a font that has embedded bitmaps" {
+    if std.os.target_os() != 0 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let probe = r##"#include <assert.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <string.h>
+#include <strings.h>
+#include <fontconfig/fontconfig.h>
+#include <ft2build.h>
+#include FT_FREETYPE_H
+#include "pkg/ui/linux/ui_linux.h"
+
+// A scalable installed face with embedded bitmap strikes at 14 and 16 pixels, or false when none is.
+static bool find_bitmap_font(char *path, size_t cap) {
+    const char *families[3] = { "Terminess Nerd Font Mono", "Terminess Nerd Font", "Terminess Nerd Font Propo" };
+    FT_Library ft = NULL;
+    if (FT_Init_FreeType(&ft) != 0) return false;
+    bool found = false;
+    for (int i = 0; i < 3 && !found; i++) {
+        FcPattern *pat = FcPatternCreate();
+        if (!pat) break;
+        FcPatternAddString(pat, FC_FAMILY, (const FcChar8 *)families[i]);
+        FcConfigSubstitute(NULL, pat, FcMatchPattern);
+        FcDefaultSubstitute(pat);
+        FcResult res = FcResultNoMatch;
+        FcPattern *m = FcFontMatch(NULL, pat, &res);
+        FcPatternDestroy(pat);
+        if (!m) continue;
+        FcChar8 *fam = NULL, *file = NULL;
+        if (FcPatternGetString(m, FC_FAMILY, 0, &fam) == FcResultMatch && fam &&
+            strcasecmp((const char *)fam, families[i]) == 0 &&
+            FcPatternGetString(m, FC_FILE, 0, &file) == FcResultMatch && file &&
+            strlen((const char *)file) < cap) {
+            FT_Face face = NULL;
+            if (FT_New_Face(ft, (const char *)file, 0, &face) == 0) {
+                bool have14 = false, have16 = false;
+                for (int s = 0; s < face->num_fixed_sizes; s++) {
+                    if (face->available_sizes[s].height == 14) have14 = true;
+                    if (face->available_sizes[s].height == 16) have16 = true;
+                }
+                if (FT_IS_SCALABLE(face) && have14 && have16) {
+                    snprintf(path, cap, "%s", (const char *)file);
+                    found = true;
+                }
+                FT_Done_Face(face);
+            }
+        }
+        FcPatternDestroy(m);
+    }
+    FT_Done_FreeType(ft);
+    return found;
+}
+
+int main(void) {
+    FcInit();
+    char path[1024];
+    if (!find_bitmap_font(path, sizeof(path))) return 0;
+    UiText *t = ui_text_create(1.0f);
+    assert(t);
+    (void)ui_text_begin_frame(t);
+    assert(ui_text_register_face(t, 16u, (const uint8_t *)path, strlen(path), 0u));
+    const uint32_t sizes[2] = { 14u, 16u };
+    const uint8_t letter[1] = { 'H' };
+    for (int i = 0; i < 2; i++) {
+        GlyphInst out[4];
+        ClipRect clips[4];
+        uint32_t clip_count = 0u;
+        TextRun run = {
+            .rect = { 0.0f, 0.0f, 100.0f, 40.0f }, .clip = { 0.0f, 0.0f, 100.0f, 40.0f },
+            .byte_len = 1u, .size_milli = (uint16_t)(sizes[i] * 16u), .face = 16u,
+            .rgba = { 255, 255, 255, 255 },
+        };
+        uint32_t n = ui_text_shape(t, &run, 1u, letter, 1u, false, out, 0u, 4u, clips, &clip_count, 4u, 0u);
+        assert(n == 1u);
+        assert(out[0].size[0] > 0.0f && out[0].size[1] > 0.0f);
+    }
+    ui_text_destroy(t);
+    return 0;
+}
+"##
+        let .Some(ran) = run_gpu_probe(probe)? else { return }
+        assert ran.status is .Code(0)
+    }
+}
