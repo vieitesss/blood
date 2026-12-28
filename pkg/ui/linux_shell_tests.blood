@@ -6742,7 +6742,7 @@ int main(void) {
     close(fds[0]);
     for (int k = 0; k < 2; k++) {
         int st = 0;
-        assert(wait(&st) == 1);
+        assert(wait(&st) > 0);
         assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
     }
     assert(got[0] > 0.0f);
