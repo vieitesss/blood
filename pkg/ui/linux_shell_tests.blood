@@ -6352,3 +6352,84 @@ int main(void) {
         assert ran.status is .Code(0)
     }
 }
+
+test "Linux text draws two Chinese characters as two glyphs when Fontconfig has a font for them" {
+    if std.os.target_os() != 0 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let listed = run(["fc-list", ":charset=82f9", "file"])?
+        if listed.stdout.len() == 0 { return }
+        let probe = r##"#include <assert.h>
+#include "pkg/ui/linux/ui_linux.h"
+
+int main(void) {
+    UiText *t = ui_text_create(1.0f);
+    assert(t);
+    (void)ui_text_begin_frame(t);
+    const uint8_t word[6] = { 0xe8, 0x8b, 0xb9, 0xe6, 0x9e, 0x9c };
+    // One run each at the same place, so both start in the same subpixel bin.
+    TextRun runs[2] = {
+        {
+            .rect = { 0.0f, 0.0f, 100.0f, 20.0f }, .clip = { 0.0f, 0.0f, 100.0f, 20.0f },
+            .byte_len = 3u, .size_milli = 14u * 16u, .rgba = { 255, 255, 255, 255 },
+        },
+    };
+    runs[1] = runs[0];
+    runs[1].byte_off = 3u;
+    GlyphInst out[8];
+    ClipRect clips[8];
+    uint32_t clip_count = 0u;
+    uint32_t n = ui_text_shape(t, runs, 2u, word, 6u, false, out, 0u, 8u, clips, &clip_count, 8u, 0u);
+    assert(n == 2u);
+    // Without a font for them both are the same empty box from one atlas slot.
+    assert(out[0].uv_pos[0] != out[1].uv_pos[0] || out[0].uv_pos[1] != out[1].uv_pos[1]);
+    ui_text_destroy(t);
+    return 0;
+}
+"##
+        let .Some(ran) = run_gpu_probe(probe)? else { return }
+        assert ran.status is .Code(0)
+    }
+}
+
+test "Linux text takes the same fallback font for a character whatever was shaped before it" {
+    if std.os.target_os() != 0 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let probe = r##"#include <assert.h>
+#include <string.h>
+#include "pkg/ui/linux/ui_linux.h"
+
+// The size of the first glyph of 'text', after 'before' was shaped by the same UiText.
+static float glyph_width(const char *before, const char *text) {
+    UiText *t = ui_text_create(1.0f);
+    assert(t);
+    (void)ui_text_begin_frame(t);
+    GlyphInst out[16];
+    ClipRect clips[4];
+    const char *both[2] = { before, text };
+    float width = 0.0f;
+    for (int i = 0; i < 2; i++) {
+        uint32_t len = (uint32_t)strlen(both[i]), clip_count = 0u;
+        if (len == 0u) continue;
+        TextRun run = {
+            .rect = { 0.0f, 0.0f, 500.0f, 40.0f }, .clip = { 0.0f, 0.0f, 500.0f, 40.0f },
+            .byte_len = len, .size_milli = 28u * 16u, .rgba = { 255, 255, 255, 255 },
+        };
+        uint32_t n = ui_text_shape(t, &run, 1u, (const uint8_t *)both[i], len, false, out, 0u, 16u, clips, &clip_count, 4u, 0u);
+        if (i == 1 && n > 0u) width = (float)out[0].size[0];
+    }
+    ui_text_destroy(t);
+    return width;
+}
+
+int main(void) {
+    // A thumbs up, then a star, a heart and an arrow: several symbol fonts have them.
+    const char *thumb = "\xf0\x9f\x91\x8d";
+    const char *later[3] = { "\xe2\x98\x85", "\xe2\x9d\xa4", "\xe2\x9e\x9c" };
+    for (int i = 0; i < 3; i++) assert(glyph_width(thumb, later[i]) == glyph_width("", later[i]));
+    return 0;
+}
+"##
+        let .Some(ran) = run_gpu_probe(probe)? else { return }
+        assert ran.status is .Code(0)
+    }
+}
