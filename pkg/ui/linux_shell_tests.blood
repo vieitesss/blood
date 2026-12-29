@@ -9148,3 +9148,193 @@ int main(void) {
         assert ran.status is .Code(0)
     }
 }
+
+/// C that the probes of font collections share: it writes one from two installed TrueType files.
+priv const COLLECTION_C: str = r##"#define FONT_MAX  (32u << 20u)
+#define TTC_HEAD  20u
+
+typedef struct { uint8_t *data; uint32_t len; } File;
+
+static File slurp(const char *path) {
+    File f = { malloc(FONT_MAX), 0u };
+    FILE *in = fopen(path, "rb");
+    assert(f.data && in);
+    f.len = (uint32_t)fread(f.data, 1u, FONT_MAX, in);
+    fclose(in);
+    return f;
+}
+
+static void spit(const char *path, File f) {
+    FILE *out = fopen(path, "wb");
+    assert(out && fwrite(f.data, 1u, f.len, out) == f.len);
+    fclose(out);
+}
+
+static uint32_t be32(const uint8_t *p) { return (uint32_t)p[0] << 24u | (uint32_t)p[1] << 16u | (uint32_t)p[2] << 8u | p[3]; }
+
+static void put32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v >> 24u); p[1] = (uint8_t)(v >> 16u); p[2] = (uint8_t)(v >> 8u); p[3] = (uint8_t)v;
+}
+
+// A collection of two TrueType files. Their tables' offsets count from the start of the whole file.
+static File collection(File a, File b) {
+    uint32_t at_a = TTC_HEAD, at_b = at_a + ((a.len + 3u) & ~3u);
+    File c = { calloc(at_b + b.len, 1u), at_b + b.len };
+    assert(c.data);
+    memcpy(c.data, "ttcf", 4u);
+    put32(c.data + 4, 0x00010000u);
+    put32(c.data + 8, 2u);
+    put32(c.data + 12, at_a);
+    put32(c.data + 16, at_b);
+    File fonts[2] = { a, b };
+    uint32_t at[2] = { at_a, at_b };
+    for (int i = 0; i < 2; i++) {
+        uint8_t *font = c.data + at[i];
+        memcpy(font, fonts[i].data, fonts[i].len);
+        uint32_t tables = (uint32_t)font[4] << 8u | font[5];
+        for (uint32_t t = 0u; t < tables; t++) {
+            uint8_t *offset = font + 12u + t * 16u + 8u;
+            put32(offset, be32(offset) + at[i]);
+        }
+    }
+    return c;
+}
+
+// Two installed TrueType files that 'measure' tells apart.
+static bool two_fonts(UiText *t, double (*measure)(UiText *, const char *), char first[1024], char second[1024]) {
+    FcPattern *pat = FcNameParse((const FcChar8 *)":charset=48 67 57 69:fontformat=TrueType");
+    FcObjectSet *want = FcObjectSetBuild(FC_FILE, (char *)NULL);
+    FcFontSet *set = FcFontList(NULL, pat, want);
+    bool found = false;
+    first[0] = 0;
+    for (int i = 0; set && i < set->nfont && !found; i++) {
+        FcChar8 *file = NULL;
+        if (FcPatternGetString(set->fonts[i], FC_FILE, 0, &file) != FcResultMatch) continue;
+        const char *path = (const char *)file, *dot = strrchr(path, '.');
+        if (!dot || strcmp(dot, ".ttf") != 0) continue;
+        if (!first[0]) {
+            snprintf(first, 1024, "%s", path);
+        } else if (measure(t, path) != measure(t, first)) {
+            snprintf(second, 1024, "%s", path);
+            found = true;
+        }
+    }
+    if (set) FcFontSetDestroy(set);
+    FcObjectSetDestroy(want);
+    FcPatternDestroy(pat);
+    return found;
+}
+"##
+
+test "Linux text opens the face a font path names after '#', and a real file holding '#' as it is" {
+    if std.os.target_os() != 0 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let fonts = std.r#test.TempDir.with_prefix("ui_linux_faces")?
+        defer std.r#test.TempDir.close_quiet(move fonts)
+        let ttc = fonts.join("two.ttc")?
+        let probe = r##"#define _POSIX_C_SOURCE 200809L
+#include <assert.h>
+#include <string.h>
+#include "pkg/ui/linux/text_linux.c"
+
+#define CAP   8u
+#define FACE  UI_FACE_USER
+@COLLECTION@
+// How much ink "HgW" takes in the font 'spec' names: 0 when the window doesn't take it.
+static double ink(UiText *t, const char *spec) {
+    if (!ui_text_register_face(t, FACE, (const uint8_t *)spec, strlen(spec), 0u)) return 0.0;
+    (void)ui_text_begin_frame(t);
+    GlyphInst out[CAP];
+    ClipRect clips[2];
+    uint32_t clip_count = 0u;
+    TextRun run = {
+        .rect = { 0.0f, 0.0f, 300.0f, 40.0f }, .clip = { 0.0f, 0.0f, 300.0f, 40.0f },
+        .byte_len = 3u, .size_milli = 24u * 16u, .face = FACE, .rgba = { 255, 255, 255, 255 },
+    };
+    uint32_t count = ui_text_shape(t, &run, 1u, (const uint8_t *)"HgW", 3u, false, out, 0u, CAP, clips, &clip_count, 2u, 0u);
+    assert(count == 3u);
+    double sum = 0.0;
+    for (uint32_t i = 0u; i < count; i++) {
+        uint32_t x = (uint32_t)(out[i].uv_pos[0] * UI_ATLAS_DIM), y = (uint32_t)(out[i].uv_pos[1] * UI_ATLAS_DIM);
+        for (uint32_t r = 0u; r < (uint32_t)out[i].size[1]; r++) {
+            for (uint32_t c = 0u; c < (uint32_t)out[i].size[0]; c++) sum += ui_text_atlas(t)[(size_t)(y + r) * UI_ATLAS_DIM + x + c];
+        }
+    }
+    return sum;
+}
+
+int main(void) {
+    UiText *t = ui_text_create(1.0f);
+    assert(t);
+    char first[1024], second[1024];
+    if (!two_fonts(t, ink, first, second)) return 0;
+    File a = slurp(first), b = slurp(second);
+
+    spit("@TTC@", collection(a, b));
+    assert(ink(t, "@TTC@") == ink(t, first));
+    assert(ink(t, "@TTC@#0") == ink(t, first));
+    assert(ink(t, "@TTC@#1") == ink(t, second));
+
+    // A face the file doesn't have is a file that can't be loaded.
+    assert(ink(t, "@TTC@#2") == 0.0);
+    assert(ink(t, "@TTC@#4294967297") == 0.0);
+    assert(ink(t, "@TTC@#") == 0.0);
+    assert(ink(t, "@TTC@#-1") == 0.0);
+    assert(ink(t, "@TTC@#1x") == 0.0);
+    assert(ink(t, "@TTC@.absent#1") == 0.0);
+
+    // A file of that very name is the one opened.
+    spit("@TTC@#1", a);
+    assert(ink(t, "@TTC@#1") == ink(t, first));
+
+    free(a.data);
+    free(b.data);
+    ui_text_destroy(t);
+    return 0;
+}
+"##
+        let .Some(ran) = run_text_probe(probe.replace("@COLLECTION@", COLLECTION_C).replace("@TTC@", ttc))? else { return }
+        assert ran.status is .Code(0)
+    }
+}
+
+test "Linux text sizes cells with the face a font path names after '#'" {
+    if std.os.target_os() != 0 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let fonts = std.r#test.TempDir.with_prefix("ui_linux_measured_faces")?
+        defer std.r#test.TempDir.close_quiet(move fonts)
+        let ttc = fonts.join("two.ttc")?
+        let probe = r##"#include "pkg/ui/linux/wgpu_linux.c"
+#include <assert.h>
+
+#define FACE  UI_FACE_USER
+@COLLECTION@
+// The width of a line in the font 'spec' names, registered as the window registers it.
+static double width(UiText *t, const char *spec) {
+    uint64_t len = strlen(spec);
+    bool ok = ui_text_register_face(t, FACE, (const uint8_t *)spec, len, 0u);
+    ui_measure_note_face(t, FACE, (const uint8_t *)spec, len, 0u, ok);
+    return ui_text_measure(t, 1.0f, (const uint8_t *)"iiiiWWWW", 8u, 24.0f, FACE, NULL, 0u);
+}
+
+int main(void) {
+    UiText *t = ui_text_create(1.0f);
+    assert(t);
+    char first[1024], second[1024];
+    if (!two_fonts(t, width, first, second)) return 0;
+    File a = slurp(first), b = slurp(second);
+
+    spit("@TTC@", collection(a, b));
+    assert(width(t, "@TTC@") == width(t, first));
+    assert(width(t, "@TTC@#1") == width(t, second));
+
+    free(a.data);
+    free(b.data);
+    ui_text_destroy(t);
+    return 0;
+}
+"##
+        let .Some(ran) = run_gpu_probe(probe.replace("@COLLECTION@", COLLECTION_C).replace("@TTC@", ttc))? else { return }
+        assert ran.status is .Code(0)
+    }
+}
