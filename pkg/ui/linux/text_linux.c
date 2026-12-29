@@ -64,6 +64,7 @@ typedef struct {
     uint32_t weight;
     uint32_t lang;
     uint8_t  mono;
+    uint8_t  color;
 } FallbackEntry;
 
 // One face at one pixel size. key is (slot << 16) | (pixel size in quarter pixels).
@@ -75,6 +76,9 @@ typedef struct {
     float      descent_px;
     float      line_px;
     float      cap_px;
+    // What a color font's bitmaps and advances are multiplied by to be one em wide, and 0 for an
+    // outline font.
+    float      strike_scale;
     uint64_t   last_use;
     bool       used;
 } SizedFont;
@@ -319,6 +323,24 @@ bool ui_text_register_face(UiText *t, uint32_t face, const uint8_t *spec, uint64
     return found.set;
 }
 
+// A font of color bitmaps (CBDT or sbix), which FreeType draws at its own fixed sizes only.
+static bool color_bitmaps(FT_Face face) {
+    return !FT_IS_SCALABLE(face) && FT_HAS_COLOR(face) && FT_HAS_FIXED_SIZES(face);
+}
+
+// Picks the smallest of a color font's sizes that is at least 'px' tall, or its largest, and returns
+// what to multiply it by to make its glyphs 'px' wide: 0 when the font can't be read.
+static float select_strike(FT_Face face, float px) {
+    int best = 0;
+    for (int i = 1; i < face->num_fixed_sizes; i++) {
+        float have = (float)face->available_sizes[best].y_ppem / 64.0f;
+        float size = (float)face->available_sizes[i].y_ppem / 64.0f;
+        if (have < px ? size > have : size >= px && size < have) best = i;
+    }
+    if (FT_Select_Size(face, best) != 0 || face->size->metrics.max_advance <= 0) return 0.0f;
+    return px / ((float)face->size->metrics.max_advance / 64.0f);
+}
+
 // Slot or extra face 'slot' at 'px_q4' quarter pixels, made on first use and kept in a small LRU;
 // a slot nobody filled is the regular sans.
 static SizedFont *sized_font(UiText *t, uint32_t slot, uint32_t px_q4) {
@@ -348,7 +370,11 @@ static SizedFont *sized_font(UiText *t, uint32_t slot, uint32_t px_q4) {
     SizedFont *f = &t->fonts[free_ix < FONT_CACHE ? free_ix : cold];
     FT_Face face = NULL;
     if (FT_New_Face(t->ft, ff->path, ff->index, &face) != 0) return NULL;
-    if (FT_Set_Char_Size(face, 0, (FT_F26Dot6)(px_q4 * 16u), 72, 72) != 0) {
+    float strike_scale = 0.0f;
+    if (color_bitmaps(face)) {
+        strike_scale = select_strike(face, (float)px_q4 / 4.0f);
+    }
+    if (strike_scale == 0.0f && FT_Set_Char_Size(face, 0, (FT_F26Dot6)(px_q4 * 16u), 72, 72) != 0) {
         FT_Done_Face(face);
         return NULL;
     }
@@ -357,14 +383,16 @@ static SizedFont *sized_font(UiText *t, uint32_t slot, uint32_t px_q4) {
         FT_Done_Face(face);
         return NULL;
     }
-    hb_ft_font_set_load_flags(hb, UI_TEXT_LOAD_FLAGS);
+    hb_ft_font_set_load_flags(hb, strike_scale > 0.0f ? FT_LOAD_COLOR : UI_TEXT_LOAD_FLAGS);
     if (f->used) drop_font(f);
     f->key = key;
     f->ft = face;
     f->hb = hb;
-    f->ascent_px = (float)face->size->metrics.ascender / 64.0f;
-    f->descent_px = -(float)face->size->metrics.descender / 64.0f;
-    f->line_px = fmaxf((float)face->size->metrics.height / 64.0f, f->ascent_px + f->descent_px);
+    f->strike_scale = strike_scale;
+    float metric = strike_scale > 0.0f ? strike_scale / 64.0f : 1.0f / 64.0f;
+    f->ascent_px = (float)face->size->metrics.ascender * metric;
+    f->descent_px = -(float)face->size->metrics.descender * metric;
+    f->line_px = fmaxf((float)face->size->metrics.height * metric, f->ascent_px + f->descent_px);
     float cap_px = 0.0f;
     const TT_OS2 *os2 = (const TT_OS2 *)FT_Get_Sfnt_Table(face, FT_SFNT_OS2);
     if (os2 && os2->version >= 2u && os2->version != 0xFFFFu && os2->sCapHeight > 0 && face->units_per_EM > 0u) {
@@ -395,6 +423,89 @@ static SizedFont *get_font(UiText *t, uint32_t slot, uint16_t size_milli) {
     return sized_font(t, slot, q4 < 24.0f ? 24u : (q4 > 65535.0f ? 65535u : (uint32_t)q4));
 }
 
+// Takes a 'w' by 'h' block of the atlas, starting at a column that is a multiple of 'align', and
+// marks it for upload. False when the atlas has no room left.
+static bool atlas_place(UiText *t, uint32_t w, uint32_t h, uint32_t align, uint32_t *x, uint32_t *y) {
+    uint32_t ax = (t->shelf_x + align - 1u) / align * align, ay = t->shelf_y, sh = t->shelf_h;
+    if (ax + w + 1u >= UI_ATLAS_DIM) {
+        ax = align;
+        ay += sh + 1u;
+        sh = 0u;
+    }
+    if (ay + h + 1u >= UI_ATLAS_DIM) {
+        // Never wipe here: glyphs this frame already placed name these texels.
+        t->atlas_full = true;
+        return false;
+    }
+    t->shelf_x = ax + w + 1u;
+    t->shelf_y = ay;
+    t->shelf_h = h > sh ? h : sh;
+    if (ay < t->dirty_y0) t->dirty_y0 = ay;
+    if (ay + h > t->dirty_y1) t->dirty_y1 = ay + h;
+    *x = ax;
+    *y = ay;
+    return true;
+}
+
+static size_t row_bytes(const FT_Bitmap *bm) {
+    return bm->pitch >= 0 ? (size_t)bm->pitch : (size_t)(-(ptrdiff_t)bm->pitch);
+}
+
+// Row 'y' from the top. A negative pitch is FreeType's bottom-up flow: the buffer holds the last row
+// first, so row y sits (rows - 1 - y) rows of |pitch| bytes past the buffer, never before it.
+static const uint8_t *bitmap_row(const FT_Bitmap *bm, uint32_t y) {
+    return bm->buffer + (size_t)(bm->pitch >= 0 ? y : bm->rows - 1u - y) * row_bytes(bm);
+}
+
+// Writes the average of the part of 'bm' under one pixel of its copy scaled by 'scale' as red, green,
+// blue and alpha. FreeType's color bitmaps are BGRA with the alpha multiplied in.
+static void scaled_pixel(const FT_Bitmap *bm, float scale, uint32_t col, uint32_t row, uint8_t *rgba) {
+    float x0 = (float)col / scale, x1 = fminf((float)(col + 1u) / scale, (float)bm->width);
+    float y0 = (float)row / scale, y1 = fminf((float)(row + 1u) / scale, (float)bm->rows);
+    float sum[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    for (uint32_t y = (uint32_t)y0; (float)y < y1; y++) {
+        float tall = fminf((float)(y + 1u), y1) - fmaxf((float)y, y0);
+        for (uint32_t x = (uint32_t)x0; (float)x < x1; x++) {
+            float part = tall * (fminf((float)(x + 1u), x1) - fmaxf((float)x, x0));
+            const uint8_t *bgra = bitmap_row(bm, y) + (size_t)x * 4u;
+            for (int c = 0; c < 4; c++) sum[c] += part * (float)bgra[c];
+        }
+    }
+    float area = 1.0f / (scale * scale);
+    rgba[0] = (uint8_t)fminf(sum[2] / area + 0.5f, 255.0f);
+    rgba[1] = (uint8_t)fminf(sum[1] / area + 0.5f, 255.0f);
+    rgba[2] = (uint8_t)fminf(sum[0] / area + 0.5f, 255.0f);
+    rgba[3] = (uint8_t)fminf(sum[3] / area + 0.5f, 255.0f);
+}
+
+// A color glyph scaled to its size. The atlas has one channel, so each of its pixels takes four
+// texels side by side: red, green, blue and alpha.
+static void raster_color(UiText *t, SizedFont *f, uint32_t gid, GlyphEntry *e) {
+    if (FT_Load_Glyph(f->ft, gid, FT_LOAD_COLOR) != 0) return;
+    const FT_Bitmap *bm = &f->ft->glyph->bitmap;
+    if (!bm->buffer || bm->pixel_mode != FT_PIXEL_MODE_BGRA || row_bytes(bm) < (size_t)bm->width * 4u) return;
+
+    float scale = f->strike_scale;
+    uint32_t w = (uint32_t)roundf((float)bm->width * scale);
+    uint32_t h = (uint32_t)roundf((float)bm->rows * scale);
+    uint32_t ax = 0u, ay = 0u;
+    if (w == 0u || h == 0u || w > GLYPH_MAX_PX / 4u || h > GLYPH_MAX_PX) return;
+    if (!atlas_place(t, w * 4u, h, 4u, &ax, &ay)) {
+        e->used = false;
+        return;
+    }
+    for (uint32_t r = 0; r < h; r++) {
+        uint8_t *line = t->atlas + (size_t)(ay + r) * UI_ATLAS_DIM + ax;
+        for (uint32_t c = 0; c < w; c++) scaled_pixel(bm, scale, c, r, line + (size_t)c * 4u);
+    }
+    e->x = (uint16_t)ax;
+    e->y = (uint16_t)ay;
+    e->w = (uint16_t)w;
+    e->h = (uint16_t)h;
+    e->bx = (int16_t)roundf((float)f->ft->glyph->bitmap_left * scale);
+    e->by = (int16_t)roundf((float)f->ft->glyph->bitmap_top * scale);
+}
+
 static const GlyphEntry *raster(UiText *t, SizedFont *f, uint32_t gid, uint32_t subbin) {
     // slot and size 25 bits | glyph 24 | subpixel bin 2.
     uint64_t key = ((uint64_t)f->key << 26) | ((uint64_t)(gid & 0xFFFFFFu) << 2) | (uint64_t)(subbin & 3u);
@@ -409,6 +520,13 @@ static const GlyphEntry *raster(UiText *t, SizedFont *f, uint32_t gid, uint32_t 
     if (ix == GLYPH_CAP) { t->atlas_full = true; return NULL; }
     GlyphEntry *e = &t->glyphs[ix];
 
+    if (f->strike_scale > 0.0f) {
+        *e = (GlyphEntry){ .key = key, .used = true };
+        raster_color(t, f, gid, e);
+        // An entry left unused is one the atlas had no room for.
+        return e->used ? e : NULL;
+    }
+
     FT_Vector delta = { (FT_Pos)(subbin * 16u), 0 };
     FT_Set_Transform(f->ft, NULL, &delta);
     FT_Error err = FT_Load_Glyph(f->ft, gid, UI_TEXT_LOAD_FLAGS);
@@ -417,38 +535,20 @@ static const GlyphEntry *raster(UiText *t, SizedFont *f, uint32_t gid, uint32_t 
     const FT_Bitmap *bm = &f->ft->glyph->bitmap;
     uint32_t gw = err ? 0u : bm->width;
     uint32_t gh = err ? 0u : bm->rows;
-    size_t stride = bm->pitch >= 0 ? (size_t)bm->pitch : (size_t)(-(ptrdiff_t)bm->pitch);
     FT_Int bl = err ? 0 : f->ft->glyph->bitmap_left;
     FT_Int bt = err ? 0 : f->ft->glyph->bitmap_top;
     if (gw == 0 || gh == 0 || gw > GLYPH_MAX_PX || gh > GLYPH_MAX_PX ||
         bl < INT16_MIN || bl > INT16_MAX || bt < INT16_MIN || bt > INT16_MAX ||
-        !bm->buffer || stride < gw || bm->pixel_mode != FT_PIXEL_MODE_GRAY) {
+        !bm->buffer || row_bytes(bm) < gw || bm->pixel_mode != FT_PIXEL_MODE_GRAY) {
         // Nothing to draw (a space, a colour bitmap, or larger than the atlas): remember that, so it is not loaded again.
         *e = (GlyphEntry){ .key = key, .used = true };
         return e;
     }
-    uint32_t ax = t->shelf_x, ay = t->shelf_y, sh = t->shelf_h;
-    if (ax + gw + 1u >= UI_ATLAS_DIM) {
-        ax = 1u;
-        ay += sh + 1u;
-        sh = 0u;
-    }
-    if (ay + gh + 1u >= UI_ATLAS_DIM) {
-        // Never wipe here: glyphs this frame already placed name these texels.
-        t->atlas_full = true;
-        return NULL;
-    }
+    uint32_t ax = 0u, ay = 0u;
+    if (!atlas_place(t, gw, gh, 1u, &ax, &ay)) return NULL;
     for (uint32_t r = 0; r < gh; r++) {
-        // A negative pitch is FreeType's bottom-up flow: the buffer holds the last row first, so
-        // top row r sits (gh - 1 - r) rows of |pitch| bytes past the buffer, never before it.
-        size_t row = (size_t)(bm->pitch >= 0 ? r : gh - 1u - r) * stride;
-        memcpy(t->atlas + (size_t)(ay + r) * UI_ATLAS_DIM + ax, bm->buffer + row, gw);
+        memcpy(t->atlas + (size_t)(ay + r) * UI_ATLAS_DIM + ax, bitmap_row(bm, r), gw);
     }
-    t->shelf_x = ax + gw + 1u;
-    t->shelf_y = ay;
-    t->shelf_h = gh > sh ? gh : sh;
-    if (ay < t->dirty_y0) t->dirty_y0 = ay;
-    if (ay + gh > t->dirty_y1) t->dirty_y1 = ay + gh;
     *e = (GlyphEntry){
         .key = key,
         .x = (uint16_t)ax, .y = (uint16_t)ay, .w = (uint16_t)gw, .h = (uint16_t)gh,
@@ -561,6 +661,32 @@ static bool fc_find_char(UiText *t, uint32_t cp, const char *lang, int weight, b
     return false;
 }
 
+// The first color bitmap font of the list that has 'cp'. Fontconfig calls some of them scalable,
+// and also lists color fonts made of outlines, so FreeType says which each one is.
+static bool fc_find_color_char(UiText *t, uint32_t cp, const char *lang, int weight, FaceFile *out) {
+    const FcFontSet *found = sorted_fonts(t, lang, weight);
+    for (int i = 0; found && i < found->nfont; i++) {
+        FcCharSet *has = NULL;
+        FcBool color = FcFalse;
+        FcChar8 *file = NULL;
+        int index = 0;
+        if (FcPatternGetCharSet(found->fonts[i], FC_CHARSET, 0, &has) != FcResultMatch || !FcCharSetHasChar(has, cp)) continue;
+        if (FcPatternGetBool(found->fonts[i], FC_COLOR, 0, &color) != FcResultMatch || !color) continue;
+        if (FcPatternGetString(found->fonts[i], FC_FILE, 0, &file) != FcResultMatch || !file) continue;
+        if (FcPatternGetInteger(found->fonts[i], FC_INDEX, 0, &index) != FcResultMatch) index = 0;
+        FT_Face face = NULL;
+        if (FT_New_Face(t->ft, (const char *)file, index, &face) != 0) continue;
+        bool usable = color_bitmaps(face);
+        FT_Done_Face(face);
+        if (!usable) continue;
+        snprintf(out->path, sizeof(out->path), "%s", (const char *)file);
+        out->index = index;
+        out->set = true;
+        return true;
+    }
+    return false;
+}
+
 // The extra slot of a font file, added on first use, or NO_EXTRA when the table is full.
 static uint32_t extra_slot(UiText *t, const char *path, int index) {
     uint32_t i = 0;
@@ -595,11 +721,11 @@ static uint32_t fallback_home(uint32_t cp, int weight, uint32_t lang, bool mono)
     return (uint32_t)(h ^ (h >> 33));
 }
 
-// A face of the size of 'base' that has 'cp', or NULL. The answer is remembered by character,
-// language, weight and fixed-widthness.
-static SizedFont *fallback_font(UiText *t, SizedFont *base, uint32_t cp, const char *lang) {
+// A face of the size of 'base' that has 'cp', a color one or an outline one, or NULL. The answer is
+// remembered by character, language, weight, fixed-widthness and color.
+static SizedFont *fallback_font(UiText *t, SizedFont *base, uint32_t cp, const char *lang, bool color) {
     int weight = weight_of(base->ft);
-    bool fixed_width = FT_IS_FIXED_WIDTH(base->ft) != 0;
+    bool fixed_width = !color && FT_IS_FIXED_WIDTH(base->ft) != 0;
     uint32_t key = cp + 1u;
     uint32_t lkey = lang_key(lang);
     uint8_t mono = fixed_width ? 1u : 0u;
@@ -609,7 +735,7 @@ static SizedFont *fallback_font(UiText *t, SizedFont *base, uint32_t cp, const c
         uint32_t i = (home + probe) & (FALLBACK_CACHE_CAP - 1u);
         FallbackEntry *e = &t->fallback[i];
         if (e->cp == 0u) { slot = i; break; }
-        if (e->cp == key && e->weight == (uint32_t)weight && e->lang == lkey && e->mono == mono) {
+        if (e->cp == key && e->weight == (uint32_t)weight && e->lang == lkey && e->mono == mono && e->color == color) {
             if (e->extra == NO_EXTRA) return NULL;
             touch_font(t, base);
             return sized_font(t, UI_FACE_SLOTS + e->extra, base->key & 0xFFFFu);
@@ -618,12 +744,13 @@ static SizedFont *fallback_font(UiText *t, SizedFont *base, uint32_t cp, const c
     }
     FaceFile file = { .set = false };
     uint32_t extra = NO_EXTRA;
-    if (fc_find_char(t, cp, lang, weight, fixed_width, &file)) {
+    if (color ? fc_find_color_char(t, cp, lang, weight, &file)
+              : fc_find_char(t, cp, lang, weight, fixed_width, &file)) {
         extra = extra_slot(t, file.path, file.index);
         if (extra == NO_EXTRA) return NULL;
     }
     t->fallback[slot] = (FallbackEntry){
-        .cp = key, .extra = extra, .weight = (uint32_t)weight, .lang = lkey, .mono = mono,
+        .cp = key, .extra = extra, .weight = (uint32_t)weight, .lang = lkey, .mono = mono, .color = color,
     };
     if (extra == NO_EXTRA) return NULL;
     touch_font(t, base);
@@ -643,12 +770,60 @@ static bool extends(uint32_t cp) {
         g == HB_UNICODE_GENERAL_CATEGORY_ENCLOSING_MARK;
 }
 
+static bool is_skin_tone(uint32_t cp) {
+    return cp >= 0x1F3FBu && cp <= 0x1F3FFu;
+}
+
+// Where the characters that a skin tone colours are: hands and people.
+static bool takes_skin_tone(uint32_t cp) {
+    return cp == 0x261Du || cp == 0x26F9u || (cp >= 0x270Au && cp <= 0x270Du) || (cp >= 0x1F385u && cp <= 0x1FAF8u);
+}
+
 static bool covers(const SizedFont *f, const Char *c, uint32_t n) {
     for (uint32_t i = 0; i < n; i++) {
         // No font has a glyph for a control character, so none is sought.
         if (c[i].cp >= 0x20u && !ignorable(c[i].cp) && FT_Get_Char_Index(f->ft, c[i].cp) == 0u) return false;
     }
     return true;
+}
+
+// The characters Unicode 16 draws as emoji without being asked to, as first and last pairs.
+static const uint32_t EMOJI_RANGES[] = {
+    0x231A, 0x231B, 0x23E9, 0x23EC, 0x23F0, 0x23F0, 0x23F3, 0x23F3, 0x25FD, 0x25FE, 0x2614, 0x2615,
+    0x2648, 0x2653, 0x267F, 0x267F, 0x2693, 0x2693, 0x26A1, 0x26A1, 0x26AA, 0x26AB, 0x26BD, 0x26BE,
+    0x26C4, 0x26C5, 0x26CE, 0x26CE, 0x26D4, 0x26D4, 0x26EA, 0x26EA, 0x26F2, 0x26F3, 0x26F5, 0x26F5,
+    0x26FA, 0x26FA, 0x26FD, 0x26FD, 0x2705, 0x2705, 0x270A, 0x270B, 0x2728, 0x2728, 0x274C, 0x274C,
+    0x274E, 0x274E, 0x2753, 0x2755, 0x2757, 0x2757, 0x2795, 0x2797, 0x27B0, 0x27B0, 0x27BF, 0x27BF,
+    0x2B1B, 0x2B1C, 0x2B50, 0x2B50, 0x2B55, 0x2B55, 0x1F004, 0x1F004, 0x1F0CF, 0x1F0CF,
+    0x1F18E, 0x1F18E, 0x1F191, 0x1F19A, 0x1F1E6, 0x1F1FF, 0x1F201, 0x1F201, 0x1F21A, 0x1F21A,
+    0x1F22F, 0x1F22F, 0x1F232, 0x1F236, 0x1F238, 0x1F23A, 0x1F250, 0x1F251, 0x1F300, 0x1F320,
+    0x1F32D, 0x1F335, 0x1F337, 0x1F37C, 0x1F37E, 0x1F393, 0x1F3A0, 0x1F3CA, 0x1F3CF, 0x1F3D3,
+    0x1F3E0, 0x1F3F0, 0x1F3F4, 0x1F3F4, 0x1F3F8, 0x1F43E, 0x1F440, 0x1F440, 0x1F442, 0x1F4FC,
+    0x1F4FF, 0x1F53D, 0x1F54B, 0x1F54E, 0x1F550, 0x1F567, 0x1F57A, 0x1F57A, 0x1F595, 0x1F596,
+    0x1F5A4, 0x1F5A4, 0x1F5FB, 0x1F64F, 0x1F680, 0x1F6C5, 0x1F6CC, 0x1F6CC, 0x1F6D0, 0x1F6D2,
+    0x1F6D5, 0x1F6D7, 0x1F6DC, 0x1F6DF, 0x1F6EB, 0x1F6EC, 0x1F6F4, 0x1F6FC, 0x1F7E0, 0x1F7EB,
+    0x1F7F0, 0x1F7F0, 0x1F90C, 0x1F93A, 0x1F93C, 0x1F945, 0x1F947, 0x1F9FF, 0x1FA70, 0x1FA7C,
+    0x1FA80, 0x1FA89, 0x1FA8F, 0x1FAC6, 0x1FACE, 0x1FADC, 0x1FADF, 0x1FAE9, 0x1FAF0, 0x1FAF8,
+};
+
+// Whether a character with its marks asks to be drawn as an emoji: by the emoji selector, a skin tone,
+// a joiner or a keycap, or by being one of those characters. The text selector says it does not.
+static bool wants_emoji(const Char *c, uint32_t n) {
+    bool selector = false, skin = false, joiner = false, keycap = false;
+    for (uint32_t i = 1u; i < n; i++) {
+        if (c[i].cp == 0xFE0Eu) return false;
+        selector |= c[i].cp == 0xFE0Fu;
+        skin |= is_skin_tone(c[i].cp);
+        joiner |= c[i].cp == 0x200Du;
+        keycap |= c[i].cp == 0x20E3u;
+    }
+    uint32_t cp = c[0].cp;
+    if (cp < 0x80u) return selector && keycap;
+    if (selector || skin || joiner) return true;
+    for (size_t i = 0; i < sizeof(EMOJI_RANGES) / sizeof(EMOJI_RANGES[0]); i += 2u) {
+        if (cp <= EMOJI_RANGES[i + 1u]) return cp >= EMOJI_RANGES[i];
+    }
+    return false;
 }
 
 // The characters of the text with their scripts. A space, digit or mark has the script of its
@@ -693,11 +868,12 @@ static uint32_t shape_run(UiText *t, const SizedFont *base, const SizedFont *f, 
     // Without memory for all of them, draw those that fit.
     uint32_t end_n = count > UINT32_MAX - n ? n : ensure_shaped(t, n + (uint32_t)count);
     if (end_n < n + count) *whole = false;
+    float px = f->strike_scale > 0.0f ? f->strike_scale / 64.0f : 1.0f / 64.0f;
     for (unsigned int i = 0; i < count && n < end_n; i++) {
         t->shaped[n++] = (Shaped){
             .gid = info[i].codepoint, .cluster = info[i].cluster,
-            .adv = (float)pos[i].x_advance / 64.0f,
-            .dx = (float)pos[i].x_offset / 64.0f, .dy = (float)pos[i].y_offset / 64.0f,
+            .adv = (float)pos[i].x_advance * px,
+            .dx = (float)pos[i].x_offset * px, .dy = (float)pos[i].y_offset * px,
             .slot = f == base ? 0u : (uint16_t)(f->key >> 16),
         };
     }
@@ -732,14 +908,25 @@ static uint32_t shape_runs(UiText *t, SizedFont *f, const uint8_t *s, uint32_t l
     SizedFont *run = NULL;
     for (uint32_t i = 0; i < chars;) {
         uint32_t j = i + 1u;
-        // A joiner takes the character after it too.
-        while (j < chars && extends(t->chars[j].cp)) j += t->chars[j].cp == 0x200Du && j + 1u < chars ? 2u : 1u;
+        // A joiner takes the character after it too, and a hand or a person takes its skin tone.
+        while (j < chars && (extends(t->chars[j].cp) ||
+                             (is_skin_tone(t->chars[j].cp) && takes_skin_tone(t->chars[j - 1u].cp)))) {
+            j += t->chars[j].cp == 0x200Du && j + 1u < chars ? 2u : 1u;
+        }
         const Char *c = &t->chars[i];
-        SizedFont *want = covers(f, c, j - i) ? f : NULL;
-        if (!want && run && !fixed_width && covers(run, c, j - i)) want = run;
+        // An emoji takes a color font even when a text font has it. Anything else takes one only
+        // when no text font does.
+        SizedFont *want = NULL;
+        if (wants_emoji(c, j - i)) {
+            touch_font(t, run);
+            want = fallback_font(t, f, c->cp, lang, true);
+        }
+        if (!want && covers(f, c, j - i)) want = f;
+        if (!want && run && !fixed_width && run->strike_scale == 0.0f && covers(run, c, j - i)) want = run;
         if (!want && !ignorable(c->cp)) {
             touch_font(t, run);
-            want = fallback_font(t, f, c->cp, lang);
+            want = fallback_font(t, f, c->cp, lang, false);
+            if (!want) want = fallback_font(t, f, c->cp, lang, true);
         }
         if (!want) want = f;
         if (run && (want != run || c->script != t->chars[from].script)) {
@@ -836,7 +1023,9 @@ typedef struct {
 
 static void emit_glyph(UiText *t, Emit *em, SizedFont *f, uint32_t gid, float gx, float base_px, float dy) {
     if (em->n >= em->cap || !isfinite(gx) || !isfinite(base_px) || !isfinite(dy)) return;
-    bool single_bin = (f->key & 0xFFFFu) > GLYPH_SINGLE_BIN_PX * 4u;
+    // A color bitmap is not moved by parts of a pixel.
+    bool color = f->strike_scale > 0.0f;
+    bool single_bin = color || (f->key & 0xFFFFu) > GLYPH_SINGLE_BIN_PX * 4u;
     float fl = single_bin ? roundf(gx) : floorf(gx);
     uint32_t subbin = single_bin ? 0u : ((uint32_t)floorf((gx - fl) * 4.0f) & 3u);
     const GlyphEntry *e = raster(t, f, gid, subbin);
@@ -860,8 +1049,9 @@ static void emit_glyph(UiText *t, Emit *em, SizedFont *f, uint32_t gid, float gx
     g->color = em->color;
     g->size = (blood_f16x2){ (_Float16)(e->w * em->zoom), (_Float16)(e->h * em->zoom_y) };
     g->uv_pos = (blood_f16x2){ (_Float16)((float)e->x * inv), (_Float16)((float)e->y * inv) };
-    g->uv_size = (blood_f16x2){ (_Float16)((float)e->w * inv), (_Float16)((float)e->h * inv) };
-    g->clip_ix = em->clip_ix;
+    g->uv_size = (blood_f16x2){ (_Float16)((float)(color ? e->w * 4u : e->w) * inv), (_Float16)((float)e->h * inv) };
+    // A color glyph keeps its own colors, so its polarity bits say what it is instead.
+    g->clip_ix = color ? em->clip_ix | UI_GLYPH_COLOR : em->clip_ix;
 }
 
 // Shaped glyphs [i0, i1) from pen x_px on the baseline base_px.

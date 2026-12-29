@@ -71,6 +71,9 @@ typedef uint16_t blood_f16x2 __attribute__((vector_size(4)));
 // font's embedded bitmap strikes do not replace the gray outlines the atlas draws.
 #define UI_TEXT_LOAD_FLAGS (FT_LOAD_DEFAULT | FT_LOAD_TARGET_LIGHT | FT_LOAD_NO_BITMAP)
 
+// The top two bits of a GlyphInst's clip_ix when its atlas texels are a color glyph, four to a pixel.
+#define UI_GLYPH_COLOR (3u << 30)
+
 // On ELF (Clang or GCC), emit NUL-terminated `.blood.deplibs` records only when the matching
 // system headers were present above, so headless links never require desktop -dev libs. Using a
 // data section avoids inline asm, keeping external `-fno-gnu-inline-asm` builds working.

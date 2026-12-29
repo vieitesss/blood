@@ -486,6 +486,23 @@ fn txb_text_coverage(cov: f32, luminance: f32, pol: u32) -> f32 {
     return mix(txb_srgb_cov(a, ink_lin, ink_srgb, 0.94), txb_srgb_cov(a, ink_lin, ink_srgb, 0.06), t);
 }
 
+// A color glyph's pixel, linear and premultiplied. The atlas holds each as four texels side by side,
+// sRGB red, green, blue and alpha, from a column that is a multiple of four (UI_GLYPH_COLOR).
+fn color_glyph(in: GlyphVOut) -> vec4<f32> {
+    if (in.cell.x > in.size.x || in.cell.y > in.size.y) { discard; }
+    var at = vec2<i32>(in.uv * vec2<f32>(textureDimensions(atlas)));
+    at.x = at.x & ~3;
+    let a = textureLoad(atlas, at + vec2<i32>(3, 0), 0).r;
+    if (a <= 0.002) { discard; }
+    let srgb = vec3<f32>(
+        textureLoad(atlas, at, 0).r,
+        textureLoad(atlas, at + vec2<i32>(1, 0), 0).r,
+        textureLoad(atlas, at + vec2<i32>(2, 0), 0).r,
+    ) / a;
+    let lin = vec3<f32>(txb_srgb_decode(srgb.r), txb_srgb_decode(srgb.g), txb_srgb_decode(srgb.b));
+    return vec4<f32>(lin * a, a);
+}
+
 @fragment
 fn glyph_fs(in: GlyphVOut) -> @location(0) vec4<f32> {
     var coverage_scale = 1.0;
@@ -503,6 +520,7 @@ fn glyph_fs(in: GlyphVOut) -> @location(0) vec4<f32> {
             coverage_scale = coverage_scale * clamp(edge * (64.0 / f32(feather)), 0.0, 1.0);
         }
     }
+    if (pol == 3u) { return color_glyph(in) * (in.color.a * coverage_scale); }
     var cov = textureSampleLevel(atlas, atlas_samp, in.uv, 0.0).r;
     if (in.frac.x > 0.0 || in.frac.y > 0.0) {
         // The glyph is frac of a pixel right of and below this pixel grid, so each pixel takes its
