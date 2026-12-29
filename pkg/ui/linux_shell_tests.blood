@@ -9062,3 +9062,89 @@ int main(void) {
         assert ran.status is .Code(0)
     }
 }
+
+test "Linux text draws emoji in color from a color font, one em wide, and keeps text symbols as text" {
+    if std.os.target_os() != 0 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let listed = run(["fc-list", ":charset=1f680:color=true", "file"])?
+        if listed.stdout.len() == 0 { return }
+        let probe = r##"#define _POSIX_C_SOURCE 200809L
+#include <assert.h>
+#include <string.h>
+#include "pkg/ui/linux/text_linux.c"
+
+#define CAP      8u
+#define SIZE     16u
+#define COLORED  3u
+
+static GlyphInst out[CAP];
+
+static uint32_t draw(UiText *t, const char *text) {
+    ClipRect clips[2];
+    uint32_t clip_count = 0u, len = (uint32_t)strlen(text);
+    TextRun run = {
+        .rect = { 0.0f, 0.0f, 300.0f, 24.0f }, .clip = { 0.0f, 0.0f, 300.0f, 24.0f },
+        .byte_len = len, .size_milli = SIZE * 16u, .rgba = { 255, 255, 255, 255 },
+    };
+    return ui_text_shape(t, &run, 1u, (const uint8_t *)text, len, false, out, 0u, CAP, clips, &clip_count, 2u, 0u);
+}
+
+static bool colored(const char *text, UiText *t) {
+    return draw(t, text) == 1u && out[0].clip_ix >> 30u == COLORED;
+}
+
+int main(void) {
+    UiText *t = ui_text_create(1.0f);
+    assert(t);
+    (void)ui_text_begin_frame(t);
+
+    // Each emoji is one color glyph, joined ones too.
+    assert(colored("\U0001F680", t));
+    float rocket_u = out[0].uv_pos[0], rocket_v = out[0].uv_pos[1];
+    assert(colored("\U0001F389", t));
+    assert(out[0].uv_pos[0] != rocket_u || out[0].uv_pos[1] != rocket_v);
+    assert(colored("\U0001F469\u200D\U0001F4BB", t));
+    assert(colored("\U0001F1EA\U0001F1F8", t));
+    assert(colored("\U0001F44D\U0001F3FD", t));
+    assert(colored("\u261D\U0001F3FD", t));
+    assert(colored("\u26A0\uFE0F", t));
+
+    // A bitmap with a negative pitch holds its bottom row first.
+    uint8_t rows[2][4] = { { 1, 2, 3, 255 }, { 10, 20, 30, 255 } }, rgba[4];
+    FT_Bitmap upward = { .rows = 2, .width = 1, .pitch = -4, .buffer = &rows[0][0] };
+    scaled_pixel(&upward, 1.0f, 0u, 0u, rgba);
+    assert(rgba[0] == 30 && rgba[1] == 20 && rgba[2] == 10 && rgba[3] == 255);
+
+    // Its texels hold red, green, blue and alpha side by side.
+    assert(colored("\U0001F680", t));
+    uint32_t x = (uint32_t)(out[0].uv_pos[0] * UI_ATLAS_DIM), y = (uint32_t)(out[0].uv_pos[1] * UI_ATLAS_DIM);
+    uint32_t w = (uint32_t)out[0].size[0], h = (uint32_t)out[0].size[1];
+    bool hued = false;
+    for (uint32_t r = 0u; r < h; r++) {
+        for (uint32_t c = 0u; c < w; c++) {
+            const uint8_t *p = ui_text_atlas(t) + (size_t)(y + r) * UI_ATLAS_DIM + x + c * 4u;
+            if (p[3] == 255u && p[0] != p[2]) hued = true;
+        }
+    }
+    assert(hued);
+
+    // It is one em wide, and the text after it starts there.
+    assert(w >= SIZE - 1u && w <= SIZE + 1u);
+    assert(draw(t, "H") == 1u);
+    float alone = out[0].pos[0];
+    assert(draw(t, "\U0001F680H") == 2u);
+    assert(fabsf(out[1].pos[0] - alone - (float)SIZE) <= 1.0f);
+
+    // Without the emoji selector these stay text.
+    assert(draw(t, "\u2713") == 1u && out[0].clip_ix >> 30u != COLORED);
+    assert(draw(t, "\u26A0") == 1u && out[0].clip_ix >> 30u != COLORED);
+    assert(draw(t, "1") == 1u && out[0].clip_ix >> 30u != COLORED);
+
+    ui_text_destroy(t);
+    return 0;
+}
+"##
+        let .Some(ran) = run_text_probe(probe)? else { return }
+        assert ran.status is .Code(0)
+    }
+}
