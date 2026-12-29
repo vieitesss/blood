@@ -1,0 +1,221 @@
+/// Headless frame tests for the pane's drawing shifts (`set_content_shift`).
+namespace ui.terminal
+
+priv struct ShfApp {
+    pane: PaneState,
+}
+
+priv fn shf_app_draw(app: ShfApp, mut v: ui.View<u8>) {
+    view_pane(app.pane, mut v)
+}
+
+priv fn shf_feed(mut s: PaneState, text: str) {
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len())
+    bytes.push_str(text)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    s.feed(bytes.view_of(), 100u64, mut actions)
+}
+
+// 10x20 cells, so the grid starts at (4, 6) and is 120 x 80.
+priv fn shf_pane() -> PaneState {
+    let s: PaneState = PaneState.new(4u64, 12u64, .Dark)
+    s.set_metrics(CellMetrics {
+        cell_w: 10.0,
+        cell_h: 20.0,
+        ascent: 15.0,
+        descent: 5.0,
+        pad_x: 4.0,
+        pad_y: 6.0,
+        scale_factor: 1.0,
+    }, 14.0)
+    s
+}
+
+// Lines L0..L7: L4..L7 are visible and L3 is the line above.
+priv fn shf_history() -> PaneState {
+    let s: PaneState = shf_pane()
+    shf_feed(mut s, "L0\r\nL1\r\nL2\r\nL3\r\nL4\r\nL5\r\nL6\r\nL7")
+    s
+}
+
+priv fn shf_scroll(mut s: PaneState, lines: i64) {
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    s.handle_input(PaneInput.Scroll { delta_lines: lines, mods: vt.KeyMods.none(), col: 0u64, row: 0u64, x_pt: 0.0, y_pt: 0.0 }, 200u64, mut actions)
+}
+
+priv fn shf_frame(move s: PaneState) -> (ui.Scene<u8>, ui.Window) {
+    let w: ui.Scene<u8> = ui.Scene.open<u8>(512u64, 200.0, 140.0)
+    w.prefer(.Instant)
+    let sh: ui.Window = ui.Window.headless(.Dark)
+    let _ = w.step_with(ShfApp { pane: move s }, mut sh, ui.OutlineText { advance: 10.0 }, shf_app_draw)
+    (move w, move sh)
+}
+
+priv fn shf_eq4(a: simd<f32, 4>, b: simd<f32, 4>) -> bool {
+    let x = std.simd.f32x4.to_array(a)
+    let y = std.simd.f32x4.to_array(b)
+    x[0u64] == y[0u64] && x[1u64] == y[1u64] && x[2u64] == y[2u64] && x[3u64] == y[3u64]
+}
+
+priv fn shf_same_frame(a: ui.Window, b: ui.Window) -> bool {
+    let x = a.core.fb
+    let y = b.core.fb
+    if x.quads.len() != y.quads.len() || x.runs.len() != y.runs.len() || x.images.len() != y.images.len() {
+        return false
+    }
+    for i in 0..x.quads.len() {
+        if !shf_eq4(x.quads[i].rect, y.quads[i].rect) || !shf_eq4(x.quads[i].clip, y.quads[i].clip) {
+            return false
+        }
+    }
+    for i in 0..x.runs.len() {
+        if !shf_eq4(x.runs[i].rect, y.runs[i].rect) || !shf_eq4(x.runs[i].clip, y.runs[i].clip) || x.runs[i].byte_len != y.runs[i].byte_len {
+            return false
+        }
+    }
+    for i in 0..x.images.len() {
+        if !shf_eq4(x.images[i].rect, y.images[i].rect) || !shf_eq4(x.images[i].clip, y.images[i].clip) {
+            return false
+        }
+    }
+    true
+}
+
+/// Top of the text run holding exactly `want`, or -1000 when it is not drawn.
+priv fn shf_top(w: ui.Scene<u8>, sh: ui.Window, want: str) -> f32 {
+    let bytes: [u8] = w.slab.v.decl.bytes.view_of()
+    for run in sh.core.fb.runs {
+        let off: u64 = run.byte_off.to_u64()
+        if run.byte_len.to_u64() == want.len() && rnt_bytes_eq(bytes, off, want.len(), want) {
+            return std.simd.f32x4.to_array(run.rect)[1u64]
+        }
+    }
+    -1000.0
+}
+
+test "a zero content shift draws the same frame as a pane that never set one" {
+    let plain: PaneState = shf_history()
+    let moved: PaneState = shf_history()
+    moved.set_content_shift(10.0)
+    moved.set_content_shift(0.0)
+    let (w1, sh1) = shf_frame(move plain)
+    let (w2, sh2) = shf_frame(move moved)
+    assert shf_same_frame(sh1, sh2)
+    assert w1.slab.v.decl.kind.len() == w2.slab.v.decl.kind.len()
+    w1.close()
+    w2.close()
+}
+
+test "half a line of content shift shows the line above and cuts the last line at the grid edge" {
+    let (w0, sh0) = shf_frame(shf_history())
+    let s: PaneState = shf_history()
+    s.set_content_shift(10.0)
+    let (w, sh) = shf_frame(move s)
+    let top: f32 = shf_top(w0, sh0, "L4")
+    assert shf_top(w0, sh0, "L3") == -1000.0
+    assert shf_top(w, sh, "L3") == top - 10.0
+    assert shf_top(w, sh, "L4") == top + 10.0
+    assert shf_top(w, sh, "L7") == top + 70.0
+    for run in sh.core.fb.runs {
+        let c = std.simd.f32x4.to_array(run.clip)
+        assert c[1u64] >= 6.0 && c[1u64] + c[3u64] <= 86.0
+    }
+    w0.close()
+    w.close()
+}
+
+test "a content shift set before scrolling follows the viewport and is zero at the top of the history" {
+    let s: PaneState = shf_history()
+    s.set_content_shift(10.0)
+    shf_scroll(mut s, 1i64)
+    let (w, sh) = shf_frame(move s)
+    assert shf_top(w, sh, "L2") == shf_top(w, sh, "L3") - 20.0
+    w.close()
+
+    let at_top: PaneState = shf_history()
+    at_top.set_content_shift(10.0)
+    shf_scroll(mut at_top, 100i64)
+    let plain: PaneState = shf_history()
+    shf_scroll(mut plain, 100i64)
+    let (w1, sh1) = shf_frame(move at_top)
+    let (w2, sh2) = shf_frame(move plain)
+    assert shf_same_frame(sh1, sh2)
+    w1.close()
+    w2.close()
+}
+
+test "the alternate screen ignores the content shift" {
+    let s: PaneState = shf_history()
+    s.set_content_shift(10.0)
+    shf_feed(mut s, "\x1b[?1049h\x1b[Halt")
+    let plain: PaneState = shf_history()
+    shf_feed(mut plain, "\x1b[?1049h\x1b[Halt")
+    let (w1, sh1) = shf_frame(move s)
+    let (w2, sh2) = shf_frame(move plain)
+    assert shf_same_frame(sh1, sh2)
+    w1.close()
+    w2.close()
+}
+
+priv fn shf_sync_media(mut s: PaneState) {
+    let ops: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
+    s.plan_media_sync(mut ops)
+    let next: u32 = 10u32
+    let results: Vec<MediaUploadResult> = Vec.new<MediaUploadResult>()
+    for op in move ops {
+        match move op {
+            .Upload { slot_key, .. } => {
+                results.push(MediaUploadResult { slot_key, image_id: ui.ImageId { raw: next } })
+                next += 1u32
+            }
+            .Replace { slot_key, image_id, .. } => {
+                results.push(MediaUploadResult { slot_key, image_id })
+            }
+            .Release { .. } => {}
+        }
+    }
+    s.commit_media_sync(results.view_of())
+}
+
+test "a selection and an image that cross the top edge move with their lines" {
+    let s: PaneState = shf_pane()
+    // A 2x2-cell image on L3 and L4, then enough lines to leave L3 just above the view.
+    shf_feed(mut s, "L0\r\nL1\r\nL2\r\nL3 ")
+    shf_feed(mut s, "\x1b_Ga=T,i=1,f=32,s=1,v=1,c=2,r=2,C=1,q=2;/wAA/w==\x1b\\")
+    shf_feed(mut s, "\r\nL4\r\nL5\r\nL6\r\nL7")
+    // Select from L3 down into L4.
+    shf_scroll(mut s, 1i64)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    let none: vt.KeyMods = vt.KeyMods.none()
+    s.handle_input(PaneInput.PointerDown { button: .Left, col: 0u64, row: 0u64, x_pt: 4.0, y_pt: 6.0, clicks: .Single, mods: none }, 210u64, mut actions)
+    s.handle_input(PaneInput.PointerMove { col: 1u64, row: 1u64, x_pt: 16.0, y_pt: 30.0, mods: none }, 220u64, mut actions)
+    s.handle_input(PaneInput.PointerUp { button: .Left, col: 1u64, row: 1u64, x_pt: 16.0, y_pt: 30.0, mods: none }, 230u64, mut actions)
+    shf_scroll(mut s, -1i64)
+    s.set_content_shift(10.0)
+    shf_sync_media(mut s)
+    let (w, sh) = shf_frame(move s)
+
+    // The image's first cell row is on the line above, the second on the first visible line.
+    assert sh.core.fb.images.len() == 2u64
+    let above_drawn: bool = false
+    let first_drawn: bool = false
+    for im in sh.core.fb.images {
+        let r = std.simd.f32x4.to_array(im.rect)
+        let c = std.simd.f32x4.to_array(im.clip)
+        assert c[1u64] >= 6.0
+        if r[1u64] == -4.0 && r[3u64] == 20.0 { above_drawn = true }
+        if r[1u64] == 16.0 && r[3u64] == 20.0 { first_drawn = true }
+    }
+    assert above_drawn && first_drawn
+
+    // Selection quads: the line above runs to the right edge, the first line stops after col 1.
+    let above_sel: bool = false
+    let first_sel: bool = false
+    for q in sh.core.fb.quads {
+        let r = std.simd.f32x4.to_array(q.rect)
+        if r[0u64] == 4.0 && r[1u64] == -4.0 && r[2u64] == 120.0 && r[3u64] == 20.0 { above_sel = true }
+        if r[0u64] == 4.0 && r[1u64] == 16.0 && r[2u64] == 20.0 && r[3u64] == 20.0 { first_sel = true }
+    }
+    assert above_sel && first_sel
+    w.close()
+}

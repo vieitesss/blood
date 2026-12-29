@@ -365,7 +365,23 @@ fn rn_selection_span(
     line_sr: u64,
     line_er: u64,
 ) -> Option<(u64, u64)> {
-    if cols == 0u64 || row >= state.snap.rows.len() {
+    rn_selection_span_in(state.snap, state.snap_width_method, state.snap_unmerged_ri.view_of(), state.snap_wide_pua.view_of(), sel, row, abs_row, cols, line_sr, line_er)
+}
+
+/// `rn_selection_span` for row `row` of `snap`, which may be the line above the viewport.
+priv fn rn_selection_span_in(
+    snap: vt.Snapshot,
+    method: ui.tokens.WidthMethod,
+    unmerged_ri: [u64],
+    wide_pua: [u64],
+    sel: vt.Selection,
+    row: u64,
+    abs_row: u64,
+    cols: u64,
+    line_sr: u64,
+    line_er: u64,
+) -> Option<(u64, u64)> {
+    if cols == 0u64 || row >= snap.rows.len() {
         return .None
     }
     let (start, end) = sel.ordered()
@@ -385,12 +401,12 @@ fn rn_selection_span(
             let hi_inc: u64 = if sel.anchor.col <= sel.focus.col { sel.focus.col } else { sel.anchor.col }
             let hi_raw: u64 = if hi_inc >= cols { cols } else { hi_inc + 1u64 }
             let (c0, c1) = rn_align_wide_row(
-                state.snap.rows[row],
+                snap.rows[row],
                 row,
                 cols,
-                state.snap_width_method,
-                state.snap_unmerged_ri.view_of(),
-                state.snap_wide_pua.view_of(),
+                method,
+                unmerged_ri,
+                wide_pua,
                 lo,
                 hi_raw,
             )
@@ -408,12 +424,12 @@ fn rn_selection_span(
                 cols
             }
             let (c0, c1) = rn_align_wide_row(
-                state.snap.rows[row],
+                snap.rows[row],
                 row,
                 cols,
-                state.snap_width_method,
-                state.snap_unmerged_ri.view_of(),
-                state.snap_wide_pua.view_of(),
+                method,
+                unmerged_ri,
+                wide_pua,
                 c0_raw,
                 c1_raw,
             )
@@ -424,12 +440,12 @@ fn rn_selection_span(
                 return .Some((0u64, cols))
             }
             let cells: Vec<RnCellInfo> = rn_build_row_cells(
-                state.snap.rows[row],
+                snap.rows[row],
                 row,
                 cols,
-                state.snap_width_method,
-                state.snap_unmerged_ri.view_of(),
-                state.snap_wide_pua.view_of(),
+                method,
+                unmerged_ri,
+                wide_pua,
             )
             let cv: [RnCellInfo] = cells.view_of()
             let c0_raw: u64 = if abs_row == start.abs_row {
@@ -795,11 +811,16 @@ priv fn is_bidi_direction_mark(cp: u32) -> bool {
 /// directional marks (`U+061C` ALM, `U+200E` LRM, `U+200F` RLM) attached to pinned clusters are
 /// passed to `vt.bidi_reorder_line` in logical order and filtered back out of `v2l`.
 priv fn rn_bidi_row_map(state: PaneState, row_idx: u64, vis_cols: u64) -> Option<RnBidiRow> {
-    if !state.bidi_enabled || !state.snap_bidi_implicit || vis_cols == 0u64 || row_idx >= state.snap.rows.len() {
+    rn_bidi_row_map_in(state, state.snap, state.snap_unmerged_ri.view_of(), state.snap_wide_pua.view_of(), row_idx, vis_cols)
+}
+
+/// `rn_bidi_row_map` for row `row_idx` of `snap`, which may be the line above the viewport.
+priv fn rn_bidi_row_map_in(state: PaneState, snap: vt.Snapshot, unmerged_ri: [u64], wide_pua: [u64], row_idx: u64, vis_cols: u64) -> Option<RnBidiRow> {
+    if !state.bidi_enabled || !state.snap_bidi_implicit || vis_cols == 0u64 || row_idx >= snap.rows.len() {
         return .None
     }
     let dir: vt.BidiDirection = state.bidi_direction
-    let row: vt.RowSnapshot = state.snap.rows[row_idx]
+    let row: vt.RowSnapshot = snap.rows[row_idx]
     if !(dir is .Rtl) {
         let may_reorder: bool = false
         for run in row.runs {
@@ -832,8 +853,6 @@ priv fn rn_bidi_row_map(state: PaneState, row_idx: u64, vis_cols: u64) -> Option
         }
     }
     let method: ui.tokens.WidthMethod = state.snap_width_method
-    let unmerged_ri: [u64] = state.snap_unmerged_ri.view_of()
-    let wide_pua: [u64] = state.snap_wide_pua.view_of()
     let cps: Vec<u32> = Vec.filled<u32>(vis_cols, 0x20u32)
     let widths: Vec<u8> = Vec.filled<u8>(vis_cols, vt.WIDE_NARROW.to_u8())
     // `(after_col, scalar)` pairs for trailing implicit directional marks attached to a cluster;
@@ -1311,10 +1330,11 @@ priv fn rn_emit_pinned_run<Msg>(
     cursor_text: Srgb,
     sel_span: Option<(u64, u64)>,
     bidi: Option<RnBidiRow>,
+    media: MediaSnapshot,
 ) {
     let n: u64 = run.text.len()
     let r_end: u64 = if run.end_col > vis_cols { vis_cols } else { run.end_col }
-    let has_virtual: bool = state.media.virtual_runs.len() > 0u64
+    let has_virtual: bool = media.virtual_runs.len() > 0u64
     let has_glyphs: bool = state.media.glyph_entries.len() > 0u64
     let at: u64 = 0u64
     let cur_col: u64 = run.start_col
@@ -1322,7 +1342,7 @@ priv fn rn_emit_pinned_run<Msg>(
         let next: u64 = se_next_pinned_cluster(run.text, at, n, method, row_idx, cur_col, unmerged_ri)
         let (cp, cp_len) = se_decode_scalar(run.text, at, next)
         let single_cp: bool = cp_len > 0u64 && at + cp_len == next
-        if has_virtual && cp == ui.tokens.KITTY_PLACEHOLDER && state.media.has_virtual_placeholder(row_idx, cur_col) {
+        if has_virtual && cp == ui.tokens.KITTY_PLACEHOLDER && media.has_virtual_placeholder(row_idx, cur_col) {
             cur_col += 1u64
         } else if has_glyphs && rn_is_custom_glyph_base(cp, cp_len, single_cp) && (state.media.find_glyph(cp) is .Some(ei)) {
             let step: u64 = rn_cluster_width(run.text, at, next, row_idx, cur_col, method, wide_pua)
@@ -1591,16 +1611,21 @@ priv fn rn_emit_row<Msg>(
     line_er: u64,
     mut match_cursor: u64,
     mut fallback_budget: u64,
+    snap: vt.Snapshot,
+    media: MediaSnapshot,
+    above: bool,
 ) {
     let row_w: f32 = cols.to_f32() * cw
-    let abs_row: u64 = rn_viewport_abs_row(state.snap, row_idx)
-    let row: vt.RowSnapshot = state.snap.rows[row_idx]
+    let abs_row: u64 = rn_viewport_abs_row(snap, row_idx)
+    let row: vt.RowSnapshot = snap.rows[row_idx]
+    // The line above has no cursor or hover, and its index must not meet theirs.
+    let node_ix: u64 = if above { state.snap.rows.len() } else { row_idx }
     let line_size: vt.LineSize = row.line_size
     let is_dw: bool = !(line_size is vt.LineSize.Single)
     let is_dh: bool = (line_size is vt.LineSize.DoubleHeightTop) || (line_size is vt.LineSize.DoubleHeightBottom)
     let step_cw: f32 = if is_dw { cw * 2.0 } else { cw }
     let vis_cols: u64 = vt.line_size_effective_cols(cols, line_size)
-    let bidi: Option<RnBidiRow> = rn_bidi_row_map(state, row_idx, vis_cols)
+    let bidi: Option<RnBidiRow> = rn_bidi_row_map_in(state, snap, unmerged_ri, wide_pua, row_idx, vis_cols)
     let row_font_pt: f32 = if is_dh { font_size_pt * 2.0 } else { font_size_pt }
     let text_h: f32 = if is_dh { ch * 2.0 } else { ch }
     let slide_y: f32 = if line_size is vt.LineSize.DoubleHeightBottom { 0.0 - ch } else { 0.0 }
@@ -1609,7 +1634,7 @@ priv fn rn_emit_row<Msg>(
     let stroke_t: f32 = rn_stroke_px(ch)
 
     let clip_st: ui.StyleId = v.style(ui.Style { clip_children: true })
-    v.col_ix(row_idx, ui.Box {
+    v.col_ix(node_ix, ui.Box {
         style: clip_st,
         w: .Fixed { pt: row_w },
         h: .Fixed { pt: ch },
@@ -1640,7 +1665,7 @@ priv fn rn_emit_row<Msg>(
             // 2. Selection highlight (cell-accurate from `state.snap` with wide-glyph alignment).
             let sel_span: Option<(u64, u64)> = .None
             if state.selection is .Some(sel) {
-                if rn_selection_span(state, sel, row_idx, abs_row, cols, line_sr, line_er) is .Some((c0, c1)) {
+                if rn_selection_span_in(snap, method, unmerged_ri, wide_pua, sel, row_idx, abs_row, cols, line_sr, line_er) is .Some((c0, c1)) {
                     sel_span = .Some((c0, c1))
                     if c0 < vis_cols {
                         let sc1: u64 = if c1 > vis_cols { vis_cols } else { c1 }
@@ -1673,7 +1698,7 @@ priv fn rn_emit_row<Msg>(
 
             // 4. Focused block cursor background (behind text so the cell glyph renders inverted).
             let block_cursor_col: Option<u64> = .None
-            if state.snap.cursor is vt.CursorSnapshot.Visible { row: cr, col: cc, shape, blink } {
+            if !above && (state.snap.cursor is vt.CursorSnapshot.Visible { row: cr, col: cc, shape, blink }) {
                 let visible_now: bool = rn_cursor_visible_now(state, blink)
                 if cr == row_idx && cc < vis_cols && visible_now && state.focused && (shape is vt.CursorShape.Block) {
                     block_cursor_col = .Some(cc)
@@ -1696,7 +1721,7 @@ priv fn rn_emit_row<Msg>(
                 if run.pinned {
                     rn_collect_pinned_cell_art(mut v, run, row_idx, vis_cols, step_cw, ch, fg, method, unmerged_ri, wide_pua, state.media, bidi, mut vec_prims)
                 }
-                let skip_deco: bool = run.pinned && state.media.virtual_runs.len() > 0u64 && rn_run_is_all_placeholder(state.media, row_idx, run.start_col, r_end)
+                let skip_deco: bool = run.pinned && media.virtual_runs.len() > 0u64 && rn_run_is_all_placeholder(media, row_idx, run.start_col, r_end)
                 if !skip_deco {
                     let u_style: UnderlineStyle = rn_underline_style(run.style.underline())
                     if u_style != UnderlineStyle.None {
@@ -1711,7 +1736,7 @@ priv fn rn_emit_row<Msg>(
                     }
                 }
             }
-            if state.hover is .Some(hl) {
+            if !above && (state.hover is .Some(hl)) {
                 if hl.row == row_idx && hl.end_col > hl.start_col && hl.start_col < vis_cols {
                     let h_end: u64 = if hl.end_col > vis_cols { vis_cols } else { hl.end_col }
                     rn_emit_underline_span(mut v, bidi, hl.start_col, h_end, UnderlineStyle.Single, step_cw, ch, baseline_ratio, state.snap_theme.link_color, mut ul_buf, mut vec_prims)
@@ -1753,6 +1778,7 @@ priv fn rn_emit_row<Msg>(
                         eff_cursor_text,
                         sel_span,
                         bidi,
+                        media,
                     )
                 } else {
                     rn_emit_ascii_run(
@@ -1780,7 +1806,7 @@ priv fn rn_emit_row<Msg>(
             rn_emit_vec_canvases(mut v, row_w, ch, vec_prims)
 
             // 8. Foreground cursor (unfocused hollow block, underline, or bar).
-            if state.snap.cursor is vt.CursorSnapshot.Visible { row: cr, col: cc, shape, blink } {
+            if !above && (state.snap.cursor is vt.CursorSnapshot.Visible { row: cr, col: cc, shape, blink }) {
                 let visible_now: bool = rn_cursor_visible_now(state, blink)
                 if cr == row_idx && cc < vis_cols && visible_now {
                     let cx: f32 = rn_vis_col(bidi, cc).to_f32() * step_cw
@@ -1813,7 +1839,7 @@ priv fn rn_emit_row<Msg>(
 
             // 9. IME preedit overlay at cursor column using Unicode display width and a caret bar.
             //    Suppressed whenever password-input mode is active.
-            if !state.is_password_input() && (state.ime is ImeState.Preedit { text, cursor }) {
+            if !above && !state.is_password_input() && (state.ime is ImeState.Preedit { text, cursor }) {
                 if state.snap.cursor is vt.CursorSnapshot.Visible { row: cr, col: cc, .. } && cr == row_idx {
                     let cx: f32 = rn_vis_col(bidi, cc).to_f32() * step_cw
                     let disp_cols: u64 = ui.tokens.str_width_with(text, method)
@@ -1870,6 +1896,35 @@ priv fn rn_run_is_all_placeholder(media: MediaSnapshot, row_idx: u64, start_col:
 
 
 
+/// The viewport's rows, top down.
+priv fn rn_emit_rows<Msg>(
+    mut v: ui.View<Msg>,
+    state: PaneState,
+    cols: u64,
+    cw: f32,
+    ch: f32,
+    baseline_ratio: f32,
+    font_size_pt: f32,
+    base_fg: Srgb,
+    base_bg: Srgb,
+    eff_cursor: Srgb,
+    eff_cursor_text: Srgb,
+    method: ui.tokens.WidthMethod,
+    unmerged_ri: [u64],
+    wide_pua: [u64],
+    line_sr: u64,
+    line_er: u64,
+    mut match_cursor: u64,
+    mut fallback_budget: u64,
+) {
+    let rows: u64 = state.snap.rows.len()
+    let r: u64 = 0u64
+    while r < rows {
+        rn_emit_row(mut v, state, r, cols, cw, ch, baseline_ratio, font_size_pt, base_fg, base_bg, eff_cursor, eff_cursor_text, method, unmerged_ri, wide_pua, line_sr, line_er, mut match_cursor, mut fallback_budget, state.snap, state.media, false)
+        r += 1u64
+    }
+}
+
 /// Resolves `(base_fg, base_bg, eff_cursor, eff_cursor_text)` and `(line_sr, line_er)` shared
 /// between `view_pane` and `rn_collect_want_glyphs` so glyph texture keys always match.
 priv fn rn_pane_palette_and_lines(state: PaneState) -> (Srgb, Srgb, Srgb, Srgb, u64, u64) {
@@ -1910,84 +1965,130 @@ fn rn_collect_want_glyphs(state: PaneState, mut out: Vec<WantGlyphTex>) {
     let ch: f32 = rn_safe_pos(state.metrics.cell_h, rn_SAFE_CELL_H)
     let ascent_pt: f32 = rn_safe_ascent(ch, state.metrics.ascent)
     let scale_factor: f32 = rn_safe_scale(state.metrics.scale_factor)
-    let (base_fg, base_bg, _, eff_cursor_text, line_sr, line_er) = rn_pane_palette_and_lines(state)
-    let method: ui.tokens.WidthMethod = state.snap_width_method
-    let unmerged_ri: [u64] = state.snap_unmerged_ri.view_of()
-    let wide_pua: [u64] = state.snap_wide_pua.view_of()
-    let has_virtual: bool = state.media.virtual_runs.len() > 0u64
     let rows: u64 = state.snap.rows.len()
-    let cols: u64 = state.snap.size.cols
     let row_idx: u64 = 0u64
     while row_idx < rows {
-        let row: vt.RowSnapshot = state.snap.rows[row_idx]
-        let line_size: vt.LineSize = row.line_size
-        let is_dw: bool = !(line_size is vt.LineSize.Single)
-        let step_cw: f32 = if is_dw { cw * 2.0 } else { cw }
-        let vis_cols: u64 = vt.line_size_effective_cols(cols, line_size)
-        let abs_row: u64 = rn_viewport_abs_row(state.snap, row_idx)
-        let sel_span: Option<(u64, u64)> = match state.selection_fg_override {
-            .Some(_) => match state.selection {
-                .Some(sel) => rn_selection_span(state, sel, row_idx, abs_row, cols, line_sr, line_er),
-                .None => .None,
-            },
-            .None => .None,
-        }
-        let block_cursor_col: Option<u64> = match state.snap.cursor {
-            .Visible { row: cr, col: cc, shape, blink } => {
-                let visible_now: bool = rn_cursor_visible_now(state, blink)
-                if cr == row_idx && cc < vis_cols && visible_now && state.focused && (shape is vt.CursorShape.Block) {
-                    .Some(cc)
-                } else {
-                    .None
-                }
-            }
-            .Hidden | .ScrolledAway => .None,
-        }
-        for run in row.runs {
-            if !run.pinned || run.end_col <= run.start_col || run.start_col >= vis_cols || run.style.has_attr(vt.ATTR_HIDDEN) {
-                continue
-            }
-            let r_end: u64 = if run.end_col > vis_cols { vis_cols } else { run.end_col }
-            let (fg, _) = rn_resolve_run_colors(state.snap_palette, state.min_contrast, run.style, base_fg, base_bg)
-            let n: u64 = run.text.len()
-            let at: u64 = 0u64
-            let cur_col: u64 = run.start_col
-            while at < n && cur_col < r_end {
-                let next: u64 = se_next_pinned_cluster(run.text, at, n, method, row_idx, cur_col, unmerged_ri)
-                let (cp, cp_len) = se_decode_scalar(run.text, at, next)
-                let single_cp: bool = cp_len > 0u64 && at + cp_len == next
-                if has_virtual && cp == ui.tokens.KITTY_PLACEHOLDER && state.media.has_virtual_placeholder(row_idx, cur_col) {
-                    cur_col += 1u64
-                } else {
-                    let step: u64 = rn_cluster_width(run.text, at, next, row_idx, cur_col, method, wide_pua)
-                    if rn_is_custom_glyph_base(cp, cp_len, single_cp) && (state.media.find_glyph(cp) is .Some(ei)) {
-                        let box_w_pt: f32 = step.to_f32() * step_cw
-                        let (w_px, h_px): (u32, u32) = glyph_raster_dims(box_w_pt, ch, scale_factor)
-                        if w_px > 0u32 && h_px > 0u32 {
-                            let ink: Srgb = rn_effective_cell_ink(cur_col, step, fg, block_cursor_col, eff_cursor_text, sel_span, state.selection_fg_override)
-                            // Keep the collected list independent of `failed_decode` so `plan_media_sync`'s
-                            // glyph-list fingerprint stays stable while skipping cached failures internally.
-                            let key: MediaTexKey = glyph_tex_key(cp, ink, w_px, h_px, ascent_pt, line_size, state.media.glyph_entries[ei].gen)
-                            out.push(WantGlyphTex {
-                                cp,
-                                fg: ink,
-                                box_w_pt,
-                                box_h_pt: ch,
-                                ascent_pt,
-                                scale_factor,
-                                line_size,
-                                tex_key: key,
-                            })
-                        }
-                    }
-                    cur_col += step
-                }
-                at = next
-            }
-        }
+        rn_collect_row_glyphs(state, mut out, state.snap, state.media, state.snap_unmerged_ri.view_of(), state.snap_wide_pua.view_of(), row_idx, false, cw, ch, ascent_pt, scale_factor)
         row_idx += 1u64
     }
+    if rn_content_shift(state, ch) > 0.0 {
+        rn_collect_row_glyphs(state, mut out, state.above.snap, state.above.media, state.above.unmerged_ri.view_of(), state.above.wide_pua.view_of(), 0u64, true, cw, ch, ascent_pt, scale_factor)
+    }
     km_dedup_want_glyphs(mut out)
+}
+
+priv fn rn_collect_row_glyphs(
+    state: PaneState,
+    mut out: Vec<WantGlyphTex>,
+    snap: vt.Snapshot,
+    media: MediaSnapshot,
+    unmerged_ri: [u64],
+    wide_pua: [u64],
+    row_idx: u64,
+    above: bool,
+    cw: f32,
+    ch: f32,
+    ascent_pt: f32,
+    scale_factor: f32,
+) {
+    let (base_fg, base_bg, _, eff_cursor_text, line_sr, line_er) = rn_pane_palette_and_lines(state)
+    let method: ui.tokens.WidthMethod = state.snap_width_method
+    let has_virtual: bool = media.virtual_runs.len() > 0u64
+    let cols: u64 = state.snap.size.cols
+    let row: vt.RowSnapshot = snap.rows[row_idx]
+    let line_size: vt.LineSize = row.line_size
+    let is_dw: bool = !(line_size is vt.LineSize.Single)
+    let step_cw: f32 = if is_dw { cw * 2.0 } else { cw }
+    let vis_cols: u64 = vt.line_size_effective_cols(cols, line_size)
+    let abs_row: u64 = rn_viewport_abs_row(snap, row_idx)
+    let sel_span: Option<(u64, u64)> = match state.selection_fg_override {
+        .Some(_) => match state.selection {
+            .Some(sel) => rn_selection_span_in(snap, method, unmerged_ri, wide_pua, sel, row_idx, abs_row, cols, line_sr, line_er),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let block_cursor_col: Option<u64> = match state.snap.cursor {
+        .Visible { row: cr, col: cc, shape, blink } => {
+            let visible_now: bool = rn_cursor_visible_now(state, blink)
+            if !above && cr == row_idx && cc < vis_cols && visible_now && state.focused && (shape is vt.CursorShape.Block) {
+                .Some(cc)
+            } else {
+                .None
+            }
+        }
+        .Hidden | .ScrolledAway => .None,
+    }
+    for run in row.runs {
+        if !run.pinned || run.end_col <= run.start_col || run.start_col >= vis_cols || run.style.has_attr(vt.ATTR_HIDDEN) {
+            continue
+        }
+        let r_end: u64 = if run.end_col > vis_cols { vis_cols } else { run.end_col }
+        let (fg, _) = rn_resolve_run_colors(state.snap_palette, state.min_contrast, run.style, base_fg, base_bg)
+        let n: u64 = run.text.len()
+        let at: u64 = 0u64
+        let cur_col: u64 = run.start_col
+        while at < n && cur_col < r_end {
+            let next: u64 = se_next_pinned_cluster(run.text, at, n, method, row_idx, cur_col, unmerged_ri)
+            let (cp, cp_len) = se_decode_scalar(run.text, at, next)
+            let single_cp: bool = cp_len > 0u64 && at + cp_len == next
+            if has_virtual && cp == ui.tokens.KITTY_PLACEHOLDER && media.has_virtual_placeholder(row_idx, cur_col) {
+                cur_col += 1u64
+            } else {
+                let step: u64 = rn_cluster_width(run.text, at, next, row_idx, cur_col, method, wide_pua)
+                if rn_is_custom_glyph_base(cp, cp_len, single_cp) && (state.media.find_glyph(cp) is .Some(ei)) {
+                    let box_w_pt: f32 = step.to_f32() * step_cw
+                    let (w_px, h_px): (u32, u32) = glyph_raster_dims(box_w_pt, ch, scale_factor)
+                    if w_px > 0u32 && h_px > 0u32 {
+                        let ink: Srgb = rn_effective_cell_ink(cur_col, step, fg, block_cursor_col, eff_cursor_text, sel_span, state.selection_fg_override)
+                        // Keep the collected list independent of `failed_decode` so `plan_media_sync`'s
+                        // glyph-list fingerprint stays stable while skipping cached failures internally.
+                        let key: MediaTexKey = glyph_tex_key(cp, ink, w_px, h_px, ascent_pt, line_size, state.media.glyph_entries[ei].gen)
+                        out.push(WantGlyphTex {
+                            cp,
+                            fg: ink,
+                            box_w_pt,
+                            box_h_pt: ch,
+                            ascent_pt,
+                            scale_factor,
+                            line_size,
+                            tex_key: key,
+                        })
+                    }
+                }
+                cur_col += step
+            }
+            at = next
+        }
+    }
+}
+
+/// How far down the lines are drawn: the app's shift, at most one cell, and none without a line above.
+priv fn rn_content_shift(state: PaneState, ch: f32) -> f32 {
+    if !state.above.ready {
+        0.0
+    } else if state.content_shift_pt > ch {
+        ch
+    } else {
+        state.content_shift_pt
+    }
+}
+
+/// Opens a box clipped to the grid whose content is drawn `shift` points down with one extra cell
+/// height above, so it starts at `shift - ch`. Padding cannot be negative; an overflowing column
+/// justified to its end can be. Close with `rn_close_shifted`.
+priv fn rn_open_shifted<Msg>(mut v: ui.View<Msg>, key: str, grid_w: f32, grid_h: f32, ch: f32, shift: f32) -> (ui.Group, ui.Group, ui.Group) {
+    let clip_st: ui.StyleId = v.style(ui.Style { clip_children: true })
+    let clip = v.open_stack(key, ui.Box { style: clip_st, w: .Fixed { pt: grid_w }, h: .Fixed { pt: grid_h } })
+    let down = v.open_col("shift", ui.Box { w: .Fixed { pt: grid_w }, h: .Fixed { pt: grid_h + shift }, justify: .End })
+    let lines = v.open_col("lines", ui.Box { w: .Fixed { pt: grid_w }, h: .Fixed { pt: grid_h + ch } })
+    (move clip, move down, move lines)
+}
+
+priv fn rn_close_shifted<Msg>(mut v: ui.View<Msg>, move clip: ui.Group, move down: ui.Group, move lines: ui.Group) {
+    v.end(move lines)
+    v.end(move down)
+    v.end(move clip)
 }
 
 priv fn rn_emit_kitty_layer<Msg>(
@@ -2032,41 +2133,58 @@ priv fn rn_emit_kitty_layer<Msg>(
         h: .Fill,
     }) { mut v =>
         v.decorative()
-        v.stack("clip", ui.Box {
-            style: v.style(ui.Style { clip_children: true }),
-            w: .Fixed { pt: grid_w },
-            h: .Fixed { pt: grid_h },
-        }) { mut v =>
-            v.decorative()
-            let img_st: ui.StyleId = if overlay {
-                v.style(ui.Style { overlay: true, blocks_input: false })
-            } else {
-                ui.StyleId.none()
+        let ch: f32 = rn_safe_pos(state.metrics.cell_h, rn_SAFE_CELL_H)
+        let shift: f32 = rn_content_shift(state, ch)
+        if shift > 0.0 {
+            let (clip, down, lines) = rn_open_shifted(mut v, "clip", grid_w, grid_h, ch, shift)
+            v.stack("images", ui.Box { w: .Fixed { pt: grid_w }, h: .Fixed { pt: grid_h + ch } }) { mut v =>
+                rn_emit_kitty_draws(mut v, state, want_fg, overlay, ch, true)
             }
-            let i: u64 = 0u64
-            while i < n {
-                if (state.media.draws[i].z_index >= 0i32) == want_fg {
-                    if state.media_cache.lookup(state.media.draws[i].tex_key) is .Some(img_id) {
-                        let w_pt: f32 = state.media.draws[i].w_pt
-                        let h_pt: f32 = state.media.draws[i].h_pt
-                        if std.f32.is_finite(w_pt) && std.f32.is_finite(h_pt) && w_pt > 0.0 && h_pt > 0.0 {
-                            let ix: f32 = rn_safe_nonneg(state.media.draws[i].x_pt)
-                            let iy: f32 = rn_safe_nonneg(state.media.draws[i].y_pt)
-                            v.col_ix(i, ui.Box {
-                                style: v.style(ui.Style {
-                                    pad: ui.Insets { left: ix, top: iy, right: 0.0, bottom: 0.0 },
-                                }),
-                                w: .Fill,
-                                h: .Fill,
-                            }) { mut v =>
-                                v.image_styled("im", ui.Size { w: w_pt, h: h_pt }, img_id, img_st)
-                            }
-                        }
-                    }
-                }
-                i += 1u64
+            rn_close_shifted(mut v, move clip, move down, move lines)
+        } else {
+            v.stack("clip", ui.Box {
+                style: v.style(ui.Style { clip_children: true }),
+                w: .Fixed { pt: grid_w },
+                h: .Fixed { pt: grid_h },
+            }) { mut v =>
+                v.decorative()
+                rn_emit_kitty_draws(mut v, state, want_fg, overlay, 0.0, false)
             }
         }
+    }
+}
+
+/// `y_off` moves every draw down. Draws with a negative `y_pt` belong to the line above and are
+/// drawn only while the content is shifted.
+priv fn rn_emit_kitty_draws<Msg>(mut v: ui.View<Msg>, state: PaneState, want_fg: bool, overlay: bool, y_off: f32, shifted: bool) {
+    let img_st: ui.StyleId = if overlay {
+        v.style(ui.Style { overlay: true, blocks_input: false })
+    } else {
+        ui.StyleId.none()
+    }
+    let n: u64 = state.media.draws.len()
+    let i: u64 = 0u64
+    while i < n {
+        if (state.media.draws[i].z_index >= 0i32) == want_fg && (shifted || !(state.media.draws[i].y_pt < 0.0)) {
+            if state.media_cache.lookup(state.media.draws[i].tex_key) is .Some(img_id) {
+                let w_pt: f32 = state.media.draws[i].w_pt
+                let h_pt: f32 = state.media.draws[i].h_pt
+                if std.f32.is_finite(w_pt) && std.f32.is_finite(h_pt) && w_pt > 0.0 && h_pt > 0.0 {
+                    let ix: f32 = rn_safe_nonneg(state.media.draws[i].x_pt)
+                    let iy: f32 = rn_safe_nonneg(state.media.draws[i].y_pt + y_off)
+                    v.col_ix(i, ui.Box {
+                        style: v.style(ui.Style {
+                            pad: ui.Insets { left: ix, top: iy, right: 0.0, bottom: 0.0 },
+                        }),
+                        w: .Fill,
+                        h: .Fill,
+                    }) { mut v =>
+                        v.image_styled("im", ui.Size { w: w_pt, h: h_pt }, img_id, img_st)
+                    }
+                }
+            }
+        }
+        i += 1u64
     }
 }
 
@@ -2226,8 +2344,12 @@ priv fn emit_prompt_gutter_marks<Msg>(
     }
     let top_abs = rn_viewport_abs_row(state.snap, 0)
     let end_abs = top_abs.saturating_add(rows)
+    let shift = rn_content_shift(state, cell_height)
+    // A shifted pane also marks the line above, and keeps every mark inside the grid.
+    let first_abs = if shift > 0.0 { top_abs - 1 } else { top_abs }
+    let grid_bottom = padding_y + rows.to_f32() * cell_height
     let prompts = state.snap_prompts.view_of()
-    let start = std.slice.partition_point(prompts, { entry: PromptEntry => entry.abs_row < top_abs })
+    let start = std.slice.partition_point(prompts, { entry: PromptEntry => entry.abs_row < first_abs })
     if start >= prompts.len() || prompts[start].abs_row >= end_abs {
         return
     }
@@ -2247,11 +2369,13 @@ priv fn emit_prompt_gutter_marks<Msg>(
         let i = start
         while i < prompts.len() && prompts[i].abs_row < end_abs {
             let entry = prompts[i]
-            let row = entry.abs_row - top_abs
-            let mark_y = padding_y + row.to_f32() * cell_height + y_inset
-            if std.f32.is_finite(mark_y) && std.f32.is_finite(mark_y + mark_height) {
+            let row = if entry.abs_row < top_abs { -1.0 } else { (entry.abs_row - top_abs).to_f32() }
+            let mark_y = padding_y + row * cell_height + y_inset + shift
+            let y0 = if shift > 0.0 && mark_y < padding_y { padding_y } else { mark_y }
+            let y1 = if shift > 0.0 && mark_y + mark_height > grid_bottom { grid_bottom } else { mark_y + mark_height }
+            if std.f32.is_finite(y0) && std.f32.is_finite(y1) && y1 > y0 {
                 let _ = v.paint_rect(ui.PaintRect {
-                    at: ui.Rect.new(mark_x, mark_y, PROMPT_MARK_WIDTH_PT, mark_height),
+                    at: ui.Rect.new(mark_x, y0, PROMPT_MARK_WIDTH_PT, y1 - y0),
                     fill: prompt_status_color(state.snap_theme, entry.status, 1.0),
                     radius,
                     pin_x: .Start,
@@ -2923,6 +3047,7 @@ pub fn view_pane<Msg>(state: PaneState, mut v: ui.View<Msg>) {
 
         let grid_w: f32 = cols.to_f32() * cw
         let grid_h: f32 = rows.to_f32() * ch
+        let shift: f32 = rn_content_shift(state, ch)
         let has_kitty_draws: bool = state.media.draws.len() > 0u64
         if has_kitty_draws {
             rn_emit_kitty_layer(mut v, state, "term_kitty_bg", false, false, pad_x, pad_y, grid_w, grid_h)
@@ -2938,30 +3063,14 @@ pub fn view_pane<Msg>(state: PaneState, mut v: ui.View<Msg>) {
             h: .Fill,
             gap: 0.0,
         }) { mut v =>
-            let r: u64 = 0u64
-            while r < rows {
-                rn_emit_row(
-                    mut v,
-                    state,
-                    r,
-                    cols,
-                    cw,
-                    ch,
-                    baseline_ratio,
-                    font_size_pt,
-                    base_fg,
-                    base_bg,
-                    eff_cursor,
-                    eff_cursor_text,
-                    method,
-                    unmerged_ri,
-                    wide_pua,
-                    line_sr,
-                    line_er,
-                    mut match_cursor,
-                    mut fallback_budget,
-                )
-                r += 1u64
+            if shift > 0.0 {
+                let (clip, down, lines) = rn_open_shifted(mut v, "term_shift", grid_w, grid_h, ch, shift)
+                // The line above goes first: the search matches are walked top down.
+                rn_emit_row(mut v, state, 0u64, cols, cw, ch, baseline_ratio, font_size_pt, base_fg, base_bg, eff_cursor, eff_cursor_text, method, state.above.unmerged_ri.view_of(), state.above.wide_pua.view_of(), line_sr, line_er, mut match_cursor, mut fallback_budget, state.above.snap, state.above.media, true)
+                rn_emit_rows(mut v, state, cols, cw, ch, baseline_ratio, font_size_pt, base_fg, base_bg, eff_cursor, eff_cursor_text, method, unmerged_ri, wide_pua, line_sr, line_er, mut match_cursor, mut fallback_budget)
+                rn_close_shifted(mut v, move clip, move down, move lines)
+            } else {
+                rn_emit_rows(mut v, state, cols, cw, ch, baseline_ratio, font_size_pt, base_fg, base_bg, eff_cursor, eff_cursor_text, method, unmerged_ri, wide_pua, line_sr, line_er, mut match_cursor, mut fallback_budget)
             }
         }
 
