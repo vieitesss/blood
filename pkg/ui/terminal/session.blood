@@ -226,6 +226,8 @@ pub struct PaneState {
     priv live_fg_color: Srgb,
     priv reported_pixel_size: Option<vt.PixelSize>,
     priv content_shift_pt: f32 = 0.0,
+    priv cursor_shift_x: f32 = 0.0,
+    priv cursor_shift_y: f32 = 0.0,
     priv above: LineAbove,
     dirty: bool,
 }
@@ -686,6 +688,24 @@ pub fn PaneState.set_content_shift(mut state: PaneState, pt: f32) {
         if state.above.ready {
             se_refresh_media(mut state)
         }
+    }
+    state.dirty = true
+}
+
+/// Draws the cursor `dx` points right of and `dy` points below its cell, to glide it between cells.
+/// A block cursor inverts whatever it covers there, and the text stays where it is. Only drawing
+/// moves: selection, links and mouse positions keep using whole lines and cells.
+pub fn PaneState.set_cursor_shift(mut state: PaneState, dx: f32, dy: f32) {
+    let x: f32 = if std.f32.is_finite(dx) { dx } else { 0.0 }
+    let y: f32 = if std.f32.is_finite(dy) { dy } else { 0.0 }
+    if x == state.cursor_shift_x && y == state.cursor_shift_y {
+        return
+    }
+    state.cursor_shift_x = x
+    state.cursor_shift_y = y
+    // A block cursor changes the ink of custom glyphs under it, which are textures.
+    if state.media.glyph_entries.len() > 0u64 {
+        state.media.needs_sync = true
     }
     state.dirty = true
 }

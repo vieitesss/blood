@@ -98,6 +98,8 @@ test "a zero content shift draws the same frame as a pane that never set one" {
     let moved: PaneState = shf_history()
     moved.set_content_shift(10.0)
     moved.set_content_shift(0.0)
+    moved.set_cursor_shift(3.0, -4.0)
+    moved.set_cursor_shift(0.0, 0.0)
     let (w1, sh1) = shf_frame(move plain)
     let (w2, sh2) = shf_frame(move moved)
     assert shf_same_frame(sh1, sh2)
@@ -217,5 +219,132 @@ test "a selection and an image that cross the top edge move with their lines" {
         if r[0u64] == 4.0 && r[1u64] == 16.0 && r[2u64] == 20.0 && r[3u64] == 20.0 { first_sel = true }
     }
     assert above_sel && first_sel
+    w.close()
+}
+
+priv fn shf_has_quad(sh: ui.Window, x: f32, y: f32, width: f32, height: f32) -> bool {
+    for q in sh.core.fb.quads {
+        let r = std.simd.f32x4.to_array(q.rect)
+        if r[0u64] == x && r[1u64] == y && r[2u64] == width && r[3u64] == height {
+            return true
+        }
+    }
+    false
+}
+
+// `text`, then the cursor back on the first cell, whose top left corner is (4, 6).
+priv fn shf_cursor_pane(text: str) -> PaneState {
+    let s: PaneState = shf_pane()
+    shf_feed(mut s, text)
+    shf_feed(mut s, "\x1b[H")
+    s
+}
+
+test "each cursor shape is drawn half a cell from its cell" {
+    // DECSCUSR: 2 block, 4 underline, 6 bar.
+    let block: PaneState = shf_cursor_pane("\x1b[2 q")
+    block.set_cursor_shift(5.0, 0.0)
+    let underline: PaneState = shf_cursor_pane("\x1b[4 q")
+    underline.set_cursor_shift(5.0, 0.0)
+    let bar: PaneState = shf_cursor_pane("\x1b[6 q")
+    bar.set_cursor_shift(5.0, 0.0)
+    let hollow: PaneState = shf_cursor_pane("\x1b[2 q")
+    hollow.set_cursor_shift(5.0, 0.0)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    hollow.handle_input(PaneInput.Focus(false), 20u64, mut actions)
+
+    let (w1, sh1) = shf_frame(move block)
+    assert shf_has_quad(sh1, 9.0, 6.0, 10.0, 20.0) && !shf_has_quad(sh1, 4.0, 6.0, 10.0, 20.0)
+    let (w2, sh2) = shf_frame(move underline)
+    assert shf_has_quad(sh2, 9.0, 24.0, 10.0, 2.0) && !shf_has_quad(sh2, 4.0, 24.0, 10.0, 2.0)
+    let (w3, sh3) = shf_frame(move bar)
+    assert shf_has_quad(sh3, 9.0, 6.0, 2.0, 20.0) && !shf_has_quad(sh3, 4.0, 6.0, 2.0, 20.0)
+    let (w4, sh4) = shf_frame(move hollow)
+    assert shf_has_quad(sh4, 9.0, 6.0, 10.0, 20.0) && !shf_has_quad(sh4, 4.0, 6.0, 10.0, 20.0)
+    w1.close()
+    w2.close()
+    w3.close()
+    w4.close()
+}
+
+/// A primitive's clip rect; with `indexed` set, lane 0 is a slot in the frame's clip table.
+priv fn shf_clip(sh: ui.Window, clip: simd<f32, 4>, indexed: bool) -> [f32; 4] {
+    let c = std.simd.f32x4.to_array(clip)
+    if !indexed {
+        return c
+    }
+    std.simd.f32x4.to_array(sh.core.fb.clips[c[0u64].to_bits().to_u64()].rect)
+}
+
+/// How many text runs holding `want` are drawn in the cursor's ink inside exactly this clip.
+priv fn shf_inverted(w: ui.Scene<u8>, sh: ui.Window, want: str, x: f32, y: f32, width: f32, height: f32) -> u64 {
+    let bytes: [u8] = w.slab.v.decl.bytes.view_of()
+    let ink: Srgb = Theme.dark().cursor_text
+    let found: u64 = 0u64
+    for run in sh.core.fb.runs {
+        let c = shf_clip(sh, run.clip, (run.align & ui.engine.RUN_CLIP_INDEX) != 0u8)
+        if rnt_bytes_eq(bytes, run.byte_off.to_u64(), run.byte_len.to_u64(), want)
+            && run.rgba[0u64] == ink.r && run.rgba[1u64] == ink.g && run.rgba[2u64] == ink.b
+            && c[0u64] == x && c[1u64] == y && c[2u64] == width && c[3u64] == height
+        {
+            found += 1u64
+        }
+    }
+    found
+}
+
+priv fn shf_runs(w: ui.Scene<u8>, sh: ui.Window, want: str) -> u64 {
+    let bytes: [u8] = w.slab.v.decl.bytes.view_of()
+    let found: u64 = 0u64
+    for run in sh.core.fb.runs {
+        if rnt_bytes_eq(bytes, run.byte_off.to_u64(), run.byte_len.to_u64(), want) {
+            found += 1u64
+        }
+    }
+    found
+}
+
+test "text under a shifted block cursor stays in place and is inverted where the block covers it" {
+    let s: PaneState = shf_cursor_pane("ab\r\ncd")
+    s.set_cursor_shift(5.0, 10.0)
+    let (w, sh) = shf_frame(move s)
+    // Each line is drawn once as usual and once more through its part of the block.
+    assert shf_runs(w, sh, "ab") == 2u64 && shf_runs(w, sh, "cd") == 2u64
+    assert shf_inverted(w, sh, "ab", 9.0, 16.0, 10.0, 10.0) == 1u64
+    assert shf_inverted(w, sh, "cd", 9.0, 26.0, 10.0, 10.0) == 1u64
+    // Still whole and on its own line: the cell under the unshifted cursor is not split off.
+    assert shf_top(w, sh, "ab") == 6.0 && shf_top(w, sh, "cd") == 26.0
+    w.close()
+}
+
+test "a wide character and an emoji under a shifted block cursor are drawn again inside it" {
+    let wide: PaneState = shf_cursor_pane("漢")
+    wide.set_cursor_shift(5.0, 0.0)
+    let (w1, sh1) = shf_frame(move wide)
+    assert shf_runs(w1, sh1, "漢") == 2u64
+    assert shf_inverted(w1, sh1, "漢", 9.0, 6.0, 10.0, 20.0) == 1u64
+
+    let emoji: PaneState = shf_cursor_pane("🚀")
+    emoji.color_emoji_icons = true
+    emoji.set_cursor_shift(5.0, 0.0)
+    let (w2, sh2) = shf_frame(move emoji)
+    assert sh2.core.fb.icons.len() == 2u64
+    let icon = sh2.core.fb.icons[1u64]
+    let c = shf_clip(sh2, icon.clip, (icon.kind & ui.engine.ICON_CLIP_INDEX) != 0u8)
+    assert c[0u64] == 9.0 && c[2u64] == 10.0
+    w1.close()
+    w2.close()
+}
+
+test "content and cursor shifts add up, on every line the cursor touches" {
+    let s: PaneState = shf_history()
+    shf_feed(mut s, "\x1b[H")
+    s.set_content_shift(10.0)
+    s.set_cursor_shift(0.0, -15.0)
+    let (w, sh) = shf_frame(move s)
+    // The cursor's line (L4) starts at 16; the block starts at 1, above the grid, which cuts it at 6.
+    assert shf_has_quad(sh, 4.0, 6.0, 10.0, 15.0)
+    assert shf_inverted(w, sh, "L3", 4.0, 6.0, 10.0, 10.0) == 1u64
+    assert shf_inverted(w, sh, "L4", 4.0, 16.0, 10.0, 5.0) == 1u64
     w.close()
 }

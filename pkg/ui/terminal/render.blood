@@ -1614,6 +1614,7 @@ priv fn rn_emit_row<Msg>(
     snap: vt.Snapshot,
     media: MediaSnapshot,
     above: bool,
+    inverted: Option<Srgb>,
 ) {
     let row_w: f32 = cols.to_f32() * cw
     let abs_row: u64 = rn_viewport_abs_row(snap, row_idx)
@@ -1645,9 +1646,12 @@ priv fn rn_emit_row<Msg>(
             h: .Fixed { pt: ch },
         }) { mut v =>
 
+            // A copy seen through a shifted block cursor draws the ink only: the cursor is its
+            // background, so steps 1 to 4 paint nothing.
+
             // 1. Background RLE spans.
             for span in row.bg_spans {
-                if span.end_col > span.start_col && span.start_col < vis_cols {
+                if inverted is .None && span.end_col > span.start_col && span.start_col < vis_cols {
                     let s_end: u64 = if span.end_col > vis_cols { vis_cols } else { span.end_col }
                     let bg: Srgb = rn_resolve_color(state.snap_palette, span.color, base_bg)
                     rn_paint_col_span(mut v, bidi, span.start_col, s_end, 0.0, ch, step_cw, srgb_to_ui(bg, 1.0))
@@ -1656,7 +1660,7 @@ priv fn rn_emit_row<Msg>(
 
             // `vt.Snapshot` omits reversed cells whose foreground is `Color.Default`; paint them using `base_fg`.
             for run in row.runs {
-                if run.end_col > run.start_col && run.start_col < vis_cols && run.style.has_attr(vt.ATTR_REVERSE) && (run.style.fg() is vt.Color.Default) {
+                if inverted is .None && run.end_col > run.start_col && run.start_col < vis_cols && run.style.has_attr(vt.ATTR_REVERSE) && (run.style.fg() is vt.Color.Default) {
                     let r_end: u64 = if run.end_col > vis_cols { vis_cols } else { run.end_col }
                     rn_paint_col_span(mut v, bidi, run.start_col, r_end, 0.0, ch, step_cw, srgb_to_ui(base_fg, 1.0))
                 }
@@ -1664,7 +1668,7 @@ priv fn rn_emit_row<Msg>(
 
             // 2. Selection highlight (cell-accurate from `state.snap` with wide-glyph alignment).
             let sel_span: Option<(u64, u64)> = .None
-            if state.selection is .Some(sel) {
+            if inverted is .None && (state.selection is .Some(sel)) {
                 if rn_selection_span_in(snap, method, unmerged_ri, wide_pua, sel, row_idx, abs_row, cols, line_sr, line_er) is .Some((c0, c1)) {
                     sel_span = .Some((c0, c1))
                     if c0 < vis_cols {
@@ -1676,7 +1680,7 @@ priv fn rn_emit_row<Msg>(
             }
 
             // 3. Search match highlights (advancing cursor over sorted matches, including wrapped continuations).
-            if state.overlay is Overlay.Find(fb) {
+            if inverted is .None && (state.overlay is Overlay.Find(fb)) {
                 let total_m: u64 = fb.matches.len()
                 while match_cursor < total_m && rn_match_ends_before(fb.matches[match_cursor], abs_row, cols) {
                     match_cursor += 1u64
@@ -1698,7 +1702,9 @@ priv fn rn_emit_row<Msg>(
 
             // 4. Focused block cursor background (behind text so the cell glyph renders inverted).
             let block_cursor_col: Option<u64> = .None
-            if !above && (state.snap.cursor is vt.CursorSnapshot.Visible { row: cr, col: cc, shape, blink }) {
+            // A shifted cursor is drawn over the grid instead (`rn_emit_shifted_cursor`).
+            let cursor_here: bool = !above && !rn_cursor_shifted(state)
+            if cursor_here && (state.snap.cursor is vt.CursorSnapshot.Visible { row: cr, col: cc, shape, blink }) {
                 let visible_now: bool = rn_cursor_visible_now(state, blink)
                 if cr == row_idx && cc < vis_cols && visible_now && state.focused && (shape is vt.CursorShape.Block) {
                     block_cursor_col = .Some(cc)
@@ -1717,7 +1723,8 @@ priv fn rn_emit_row<Msg>(
                     continue
                 }
                 let r_end: u64 = if run.end_col > vis_cols { vis_cols } else { run.end_col }
-                let (fg, _) = rn_resolve_run_colors(state.snap_palette, state.min_contrast, run.style, base_fg, base_bg)
+                let (run_fg, _) = rn_resolve_run_colors(state.snap_palette, state.min_contrast, run.style, base_fg, base_bg)
+                let fg: Srgb = inverted ?? run_fg
                 if run.pinned {
                     rn_collect_pinned_cell_art(mut v, run, row_idx, vis_cols, step_cw, ch, fg, method, unmerged_ri, wide_pua, state.media, bidi, mut vec_prims)
                 }
@@ -1725,7 +1732,7 @@ priv fn rn_emit_row<Msg>(
                 if !skip_deco {
                     let u_style: UnderlineStyle = rn_underline_style(run.style.underline())
                     if u_style != UnderlineStyle.None {
-                        let ul_color: Srgb = rn_resolve_color(state.snap_palette, run.style.underline_color(), fg)
+                        let ul_color: Srgb = inverted ?? rn_resolve_color(state.snap_palette, run.style.underline_color(), fg)
                         rn_emit_underline_span(mut v, bidi, run.start_col, r_end, u_style, step_cw, ch, baseline_ratio, ul_color, mut ul_buf, mut vec_prims)
                     }
                     if run.style.has_attr(vt.ATTR_STRIKE) {
@@ -1739,7 +1746,7 @@ priv fn rn_emit_row<Msg>(
             if !above && (state.hover is .Some(hl)) {
                 if hl.row == row_idx && hl.end_col > hl.start_col && hl.start_col < vis_cols {
                     let h_end: u64 = if hl.end_col > vis_cols { vis_cols } else { hl.end_col }
-                    rn_emit_underline_span(mut v, bidi, hl.start_col, h_end, UnderlineStyle.Single, step_cw, ch, baseline_ratio, state.snap_theme.link_color, mut ul_buf, mut vec_prims)
+                    rn_emit_underline_span(mut v, bidi, hl.start_col, h_end, UnderlineStyle.Single, step_cw, ch, baseline_ratio, inverted ?? state.snap_theme.link_color, mut ul_buf, mut vec_prims)
                 }
             }
 
@@ -1750,7 +1757,8 @@ priv fn rn_emit_row<Msg>(
                 if run.end_col <= run.start_col || run.start_col >= vis_cols || run.style.has_attr(vt.ATTR_HIDDEN) {
                     continue
                 }
-                let (fg, _) = rn_resolve_run_colors(state.snap_palette, state.min_contrast, run.style, base_fg, base_bg)
+                let (run_fg, _) = rn_resolve_run_colors(state.snap_palette, state.min_contrast, run.style, base_fg, base_bg)
+                let fg: Srgb = inverted ?? run_fg
                 let font: ui.Font = rn_font_for_style(state, run.style, row_font_pt)
                 if run.pinned {
                     rn_emit_pinned_run(
@@ -1806,40 +1814,20 @@ priv fn rn_emit_row<Msg>(
             rn_emit_vec_canvases(mut v, row_w, ch, vec_prims)
 
             // 8. Foreground cursor (unfocused hollow block, underline, or bar).
-            if !above && (state.snap.cursor is vt.CursorSnapshot.Visible { row: cr, col: cc, shape, blink }) {
+            if cursor_here && (state.snap.cursor is vt.CursorSnapshot.Visible { row: cr, col: cc, shape, blink }) {
                 let visible_now: bool = rn_cursor_visible_now(state, blink)
-                if cr == row_idx && cc < vis_cols && visible_now {
+                // The focused block was painted in step 4.
+                if cr == row_idx && cc < vis_cols && visible_now && !(state.focused && (shape is vt.CursorShape.Block)) {
                     let cx: f32 = rn_vis_col(bidi, cc).to_f32() * step_cw
-                    if !state.focused {
-                        v.col_ix(rn_CURSOR_KEY_BASE, ui.Box { w: .Fill, h: .Fixed { pt: ch } }) { mut v =>
-                            let _ = v.paint_rect(ui.PaintRect {
-                                at: ui.Rect.new(cx, 0.0, step_cw, ch),
-                                fill: ui.Color.clear(),
-                                border_w: rn_HOLLOW_BORDER_W,
-                                border_color: srgb_to_ui(eff_cursor, 0.85),
-                            })
-                        }
-                    } else if shape is vt.CursorShape.Underline {
-                        v.col_ix(rn_CURSOR_KEY_BASE, ui.Box { w: .Fill, h: .Fixed { pt: ch } }) { mut v =>
-                            let _ = v.paint_rect(ui.PaintRect {
-                                at: ui.Rect.new(cx, if ch > rn_UNDERLINE_THICKNESS { ch - rn_UNDERLINE_THICKNESS } else { 0.0 }, step_cw, rn_UNDERLINE_THICKNESS),
-                                fill: srgb_to_ui(eff_cursor, 1.0),
-                            })
-                        }
-                    } else if shape is vt.CursorShape.Bar {
-                        v.col_ix(rn_CURSOR_KEY_BASE, ui.Box { w: .Fill, h: .Fixed { pt: ch } }) { mut v =>
-                            let _ = v.paint_rect(ui.PaintRect {
-                                at: ui.Rect.new(cx, 0.0, rn_BAR_WIDTH, ch),
-                                fill: srgb_to_ui(eff_cursor, 1.0),
-                            })
-                        }
+                    v.col_ix(rn_CURSOR_KEY_BASE, ui.Box { w: .Fill, h: .Fixed { pt: ch } }) { mut v =>
+                        let _ = v.paint_rect(rn_cursor_mark(state.focused, shape, cx, 0.0, step_cw, ch, eff_cursor))
                     }
                 }
             }
 
             // 9. IME preedit overlay at cursor column using Unicode display width and a caret bar.
             //    Suppressed whenever password-input mode is active.
-            if !above && !state.is_password_input() && (state.ime is ImeState.Preedit { text, cursor }) {
+            if !above && inverted is .None && !state.is_password_input() && (state.ime is ImeState.Preedit { text, cursor }) {
                 if state.snap.cursor is vt.CursorSnapshot.Visible { row: cr, col: cc, .. } && cr == row_idx {
                     let cx: f32 = rn_vis_col(bidi, cc).to_f32() * step_cw
                     let disp_cols: u64 = ui.tokens.str_width_with(text, method)
@@ -1920,7 +1908,7 @@ priv fn rn_emit_rows<Msg>(
     let rows: u64 = state.snap.rows.len()
     let r: u64 = 0u64
     while r < rows {
-        rn_emit_row(mut v, state, r, cols, cw, ch, baseline_ratio, font_size_pt, base_fg, base_bg, eff_cursor, eff_cursor_text, method, unmerged_ri, wide_pua, line_sr, line_er, mut match_cursor, mut fallback_budget, state.snap, state.media, false)
+        rn_emit_row(mut v, state, r, cols, cw, ch, baseline_ratio, font_size_pt, base_fg, base_bg, eff_cursor, eff_cursor_text, method, unmerged_ri, wide_pua, line_sr, line_er, mut match_cursor, mut fallback_budget, state.snap, state.media, false, .None)
         r += 1u64
     }
 }
@@ -1966,13 +1954,24 @@ fn rn_collect_want_glyphs(state: PaneState, mut out: Vec<WantGlyphTex>) {
     let ascent_pt: f32 = rn_safe_ascent(ch, state.metrics.ascent)
     let scale_factor: f32 = rn_safe_scale(state.metrics.scale_factor)
     let rows: u64 = state.snap.rows.len()
+    // Lines a shifted block cursor touches also need their glyphs in the cursor's text ink.
+    let block_top: Option<f32> = match rn_shifted_cursor(state) {
+        .Some((_, y, _, shape)) => if state.focused && (shape is vt.CursorShape.Block) { .Some(y) } else { .None },
+        .None => .None,
+    }
     let row_idx: u64 = 0u64
     while row_idx < rows {
-        rn_collect_row_glyphs(state, mut out, state.snap, state.media, state.snap_unmerged_ri.view_of(), state.snap_wide_pua.view_of(), row_idx, false, cw, ch, ascent_pt, scale_factor)
+        rn_collect_row_glyphs(state, mut out, state.snap, state.media, state.snap_unmerged_ri.view_of(), state.snap_wide_pua.view_of(), row_idx, false, cw, ch, ascent_pt, scale_factor, false)
+        if block_top is .Some(y) && (y - rn_line_top(state, row_idx, false, ch)).abs() < ch {
+            rn_collect_row_glyphs(state, mut out, state.snap, state.media, state.snap_unmerged_ri.view_of(), state.snap_wide_pua.view_of(), row_idx, false, cw, ch, ascent_pt, scale_factor, true)
+        }
         row_idx += 1u64
     }
     if rn_content_shift(state, ch) > 0.0 {
-        rn_collect_row_glyphs(state, mut out, state.above.snap, state.above.media, state.above.unmerged_ri.view_of(), state.above.wide_pua.view_of(), 0u64, true, cw, ch, ascent_pt, scale_factor)
+        rn_collect_row_glyphs(state, mut out, state.above.snap, state.above.media, state.above.unmerged_ri.view_of(), state.above.wide_pua.view_of(), 0u64, true, cw, ch, ascent_pt, scale_factor, false)
+        if block_top is .Some(y) && (y - rn_line_top(state, 0u64, true, ch)).abs() < ch {
+            rn_collect_row_glyphs(state, mut out, state.above.snap, state.above.media, state.above.unmerged_ri.view_of(), state.above.wide_pua.view_of(), 0u64, true, cw, ch, ascent_pt, scale_factor, true)
+        }
     }
     km_dedup_want_glyphs(mut out)
 }
@@ -1990,6 +1989,7 @@ priv fn rn_collect_row_glyphs(
     ch: f32,
     ascent_pt: f32,
     scale_factor: f32,
+    inverted: bool,
 ) {
     let (base_fg, base_bg, _, eff_cursor_text, line_sr, line_er) = rn_pane_palette_and_lines(state)
     let method: ui.tokens.WidthMethod = state.snap_width_method
@@ -2011,7 +2011,7 @@ priv fn rn_collect_row_glyphs(
     let block_cursor_col: Option<u64> = match state.snap.cursor {
         .Visible { row: cr, col: cc, shape, blink } => {
             let visible_now: bool = rn_cursor_visible_now(state, blink)
-            if !above && cr == row_idx && cc < vis_cols && visible_now && state.focused && (shape is vt.CursorShape.Block) {
+            if !above && !rn_cursor_shifted(state) && cr == row_idx && cc < vis_cols && visible_now && state.focused && (shape is vt.CursorShape.Block) {
                 .Some(cc)
             } else {
                 .None
@@ -2040,7 +2040,7 @@ priv fn rn_collect_row_glyphs(
                     let box_w_pt: f32 = step.to_f32() * step_cw
                     let (w_px, h_px): (u32, u32) = glyph_raster_dims(box_w_pt, ch, scale_factor)
                     if w_px > 0u32 && h_px > 0u32 {
-                        let ink: Srgb = rn_effective_cell_ink(cur_col, step, fg, block_cursor_col, eff_cursor_text, sel_span, state.selection_fg_override)
+                        let ink: Srgb = if inverted { eff_cursor_text } else { rn_effective_cell_ink(cur_col, step, fg, block_cursor_col, eff_cursor_text, sel_span, state.selection_fg_override) }
                         // Keep the collected list independent of `failed_decode` so `plan_media_sync`'s
                         // glyph-list fingerprint stays stable while skipping cached failures internally.
                         let key: MediaTexKey = glyph_tex_key(cp, ink, w_px, h_px, ascent_pt, line_size, state.media.glyph_entries[ei].gen)
@@ -2190,6 +2190,154 @@ priv fn rn_emit_kitty_draws<Msg>(mut v: ui.View<Msg>, state: PaneState, want_fg:
 
 priv fn rn_cursor_visible_now(state: PaneState, blink: bool) -> bool {
     !blink || !state.cursor_blink_enabled || state.cursor_blink_on || !state.focused
+}
+
+@inline(always)
+priv fn rn_cursor_shifted(state: PaneState) -> bool {
+    state.cursor_shift_x != 0.0 || state.cursor_shift_y != 0.0
+}
+
+/// The cursor's mark in the cell at (`x`, `y`): a hollow box when unfocused, else its shape.
+priv fn rn_cursor_mark(focused: bool, shape: vt.CursorShape, x: f32, y: f32, step_cw: f32, ch: f32, color: Srgb) -> ui.PaintRect {
+    if !focused {
+        ui.PaintRect {
+            at: ui.Rect.new(x, y, step_cw, ch),
+            fill: ui.Color.clear(),
+            border_w: rn_HOLLOW_BORDER_W,
+            border_color: srgb_to_ui(color, 0.85),
+        }
+    } else {
+        let at: ui.Rect = if shape is vt.CursorShape.Underline {
+            ui.Rect.new(x, y + (if ch > rn_UNDERLINE_THICKNESS { ch - rn_UNDERLINE_THICKNESS } else { 0.0 }), step_cw, rn_UNDERLINE_THICKNESS)
+        } else if shape is vt.CursorShape.Bar {
+            ui.Rect.new(x, y, rn_BAR_WIDTH, ch)
+        } else {
+            ui.Rect.new(x, y, step_cw, ch)
+        }
+        ui.PaintRect { at, fill: srgb_to_ui(color, 1.0) }
+    }
+}
+
+/// Where a shifted cursor is drawn, in grid points: `(x, y, width, shape)`. `.None` when the cursor
+/// is not shifted or not showing; an IME preedit takes its place.
+priv fn rn_shifted_cursor(state: PaneState) -> Option<(f32, f32, f32, vt.CursorShape)> {
+    if !rn_cursor_shifted(state) || (!state.is_password_input() && (state.ime is ImeState.Preedit { .. })) {
+        return .None
+    }
+    let .Visible { row: cr, col: cc, shape, blink } = state.snap.cursor else {
+        return .None
+    }
+    if cr >= state.snap.rows.len() || !rn_cursor_visible_now(state, blink) {
+        return .None
+    }
+    let line_size: vt.LineSize = state.snap.rows[cr].line_size
+    let vis_cols: u64 = vt.line_size_effective_cols(state.snap.size.cols, line_size)
+    if cc >= vis_cols {
+        return .None
+    }
+    let cw: f32 = rn_safe_pos(state.metrics.cell_w, rn_SAFE_CELL_W)
+    let ch: f32 = rn_safe_pos(state.metrics.cell_h, rn_SAFE_CELL_H)
+    let step_cw: f32 = if line_size is vt.LineSize.Single { cw } else { cw * 2.0 }
+    let x: f32 = rn_vis_col(rn_bidi_row_map(state, cr, vis_cols), cc).to_f32() * step_cw + state.cursor_shift_x
+    let y: f32 = cr.to_f32() * ch + rn_content_shift(state, ch) + state.cursor_shift_y
+    .Some((x, y, step_cw, shape))
+}
+
+/// Draws a shifted cursor over the grid. A block also draws, clipped to itself, every line it
+/// touches in the cursor's text ink, so what it covers stays readable where it is.
+priv fn rn_emit_shifted_cursor<Msg>(mut v: ui.View<Msg>, state: PaneState, pad_x: f32, pad_y: f32) {
+    let .Some((x, y, step_cw, shape)) = rn_shifted_cursor(state) else {
+        return
+    }
+    let cw: f32 = rn_safe_pos(state.metrics.cell_w, rn_SAFE_CELL_W)
+    let ch: f32 = rn_safe_pos(state.metrics.cell_h, rn_SAFE_CELL_H)
+    let grid_w: f32 = state.snap.size.cols.to_f32() * cw
+    let grid_h: f32 = state.snap.rows.len().to_f32() * ch
+    let (_, _, eff_cursor, _, _, _) = rn_pane_palette_and_lines(state)
+    let block: bool = state.focused && (shape is vt.CursorShape.Block)
+    let pad_st: ui.StyleId = v.style(ui.Style { pad: ui.Insets.xy(pad_x, pad_y), clip_children: true })
+    v.col("term_cursor", ui.Box { style: pad_st, w: .Fill, h: .Fill }) { mut v =>
+        v.decorative()
+        let clip_st: ui.StyleId = v.style(ui.Style { clip_children: true })
+        v.stack("grid", ui.Box { style: clip_st, w: .Fixed { pt: grid_w }, h: .Fixed { pt: grid_h } }) { mut v =>
+            v.col("mark", ui.Box { style: clip_st, w: .Fixed { pt: grid_w }, h: .Fixed { pt: grid_h } }) { mut v =>
+                let mark: ui.PaintRect = if block {
+                    let x0: f32 = rn_safe_nonneg(x)
+                    let y0: f32 = rn_safe_nonneg(y)
+                    let x1: f32 = if x + step_cw < grid_w { x + step_cw } else { grid_w }
+                    let y1: f32 = if y + ch < grid_h { y + ch } else { grid_h }
+                    ui.PaintRect { at: ui.Rect.new(x0, y0, x1 - x0, y1 - y0), fill: srgb_to_ui(eff_cursor, 1.0) }
+                } else {
+                    rn_cursor_mark(state.focused, shape, x, y, step_cw, ch, eff_cursor)
+                }
+                let _ = v.paint_rect(mark)
+            }
+            if block {
+                let rows: u64 = state.snap.rows.len()
+                if rn_content_shift(state, ch) > 0.0 {
+                    rn_emit_cursor_line(mut v, state, state.above.snap, state.above.media, state.above.unmerged_ri.view_of(), state.above.wide_pua.view_of(), 0u64, true, x, y, step_cw)
+                }
+                let r: u64 = 0u64
+                while r < rows {
+                    rn_emit_cursor_line(mut v, state, state.snap, state.media, state.snap_unmerged_ri.view_of(), state.snap_wide_pua.view_of(), r, false, x, y, step_cw)
+                    r += 1u64
+                }
+            }
+        }
+    }
+}
+
+/// Top of a line in grid points; the line above the viewport comes before row 0.
+priv fn rn_line_top(state: PaneState, row_idx: u64, above: bool, ch: f32) -> f32 {
+    let shift: f32 = rn_content_shift(state, ch)
+    if above { shift - ch } else { row_idx.to_f32() * ch + shift }
+}
+
+/// The part of one line under the block cursor at (`x`, `y`), redrawn in the cursor's text ink.
+/// Draws nothing when the block does not touch the line.
+priv fn rn_emit_cursor_line<Msg>(
+    mut v: ui.View<Msg>,
+    state: PaneState,
+    snap: vt.Snapshot,
+    media: MediaSnapshot,
+    unmerged_ri: [u64],
+    wide_pua: [u64],
+    row_idx: u64,
+    above: bool,
+    x: f32,
+    y: f32,
+    step_cw: f32,
+) {
+    let cw: f32 = rn_safe_pos(state.metrics.cell_w, rn_SAFE_CELL_W)
+    let ch: f32 = rn_safe_pos(state.metrics.cell_h, rn_SAFE_CELL_H)
+    let cols: u64 = state.snap.size.cols
+    let grid_w: f32 = cols.to_f32() * cw
+    let grid_h: f32 = state.snap.rows.len().to_f32() * ch
+    let top: f32 = rn_line_top(state, row_idx, above, ch)
+    let x0: f32 = rn_safe_nonneg(x)
+    let y0: f32 = rn_safe_nonneg(if y > top { y } else { top })
+    let x1: f32 = if x + step_cw < grid_w { x + step_cw } else { grid_w }
+    let low: f32 = if y < top { y + ch } else { top + ch }
+    let y1: f32 = if low < grid_h { low } else { grid_h }
+    if !(x1 > x0) || !(y1 > y0) {
+        return
+    }
+    let (base_fg, base_bg, eff_cursor, eff_cursor_text, _, _) = rn_pane_palette_and_lines(state)
+    let font_size_pt: f32 = rn_safe_pos(state.font_size_pt, rn_SAFE_FONT_PT)
+    let baseline_ratio: f32 = rn_underline_ratio(ch, state.metrics.ascent, state.metrics.descent)
+    let match_cursor: u64 = 0u64
+    let fallback_budget: u64 = rn_MAX_INLINE_FALLBACK_GLYPHS
+    let at_st: ui.StyleId = v.style(ui.Style { pad: ui.Insets { left: x0, top: y0, right: 0.0, bottom: 0.0 } })
+    v.col_ix(if above { state.snap.rows.len() } else { row_idx }, ui.Box { style: at_st, w: .Fill, h: .Fill }) { mut v =>
+        let clip_st: ui.StyleId = v.style(ui.Style { clip_children: true })
+        v.col("window", ui.Box { style: clip_st, w: .Fixed { pt: x1 - x0 }, h: .Fixed { pt: y1 - y0 } }) { mut v =>
+            // Ends at the line's right and bottom edges, which puts its left and top at or before
+            // the window's: the negative offset `rn_open_shifted` also relies on.
+            v.col("back", ui.Box { w: .Fixed { pt: grid_w - x0 }, h: .Fixed { pt: top + ch - y0 }, justify: .End, align: .End }) { mut v =>
+                rn_emit_row(mut v, state, row_idx, cols, cw, ch, baseline_ratio, font_size_pt, base_fg, base_bg, eff_cursor, eff_cursor_text, state.snap_width_method, unmerged_ri, wide_pua, 0u64, 0u64, mut match_cursor, mut fallback_budget, snap, media, above, .Some(eff_cursor_text))
+            }
+        }
+    }
 }
 
 priv const rn_IME_PREEDIT_ALPHA: f32 = 0.92
@@ -3066,13 +3214,15 @@ pub fn view_pane<Msg>(state: PaneState, mut v: ui.View<Msg>) {
             if shift > 0.0 {
                 let (clip, down, lines) = rn_open_shifted(mut v, "term_shift", grid_w, grid_h, ch, shift)
                 // The line above goes first: the search matches are walked top down.
-                rn_emit_row(mut v, state, 0u64, cols, cw, ch, baseline_ratio, font_size_pt, base_fg, base_bg, eff_cursor, eff_cursor_text, method, state.above.unmerged_ri.view_of(), state.above.wide_pua.view_of(), line_sr, line_er, mut match_cursor, mut fallback_budget, state.above.snap, state.above.media, true)
+                rn_emit_row(mut v, state, 0u64, cols, cw, ch, baseline_ratio, font_size_pt, base_fg, base_bg, eff_cursor, eff_cursor_text, method, state.above.unmerged_ri.view_of(), state.above.wide_pua.view_of(), line_sr, line_er, mut match_cursor, mut fallback_budget, state.above.snap, state.above.media, true, .None)
                 rn_emit_rows(mut v, state, cols, cw, ch, baseline_ratio, font_size_pt, base_fg, base_bg, eff_cursor, eff_cursor_text, method, unmerged_ri, wide_pua, line_sr, line_er, mut match_cursor, mut fallback_budget)
                 rn_close_shifted(mut v, move clip, move down, move lines)
             } else {
                 rn_emit_rows(mut v, state, cols, cw, ch, baseline_ratio, font_size_pt, base_fg, base_bg, eff_cursor, eff_cursor_text, method, unmerged_ri, wide_pua, line_sr, line_er, mut match_cursor, mut fallback_budget)
             }
         }
+
+        rn_emit_shifted_cursor(mut v, state, pad_x, pad_y)
 
         emit_prompt_gutter_marks(mut v, state, rows, pad_x, pad_y, ch)
 
