@@ -11,11 +11,14 @@
 UI_LINUX_DEP_LIB("harfbuzz");
 UI_LINUX_DEP_LIB("fontconfig");
 UI_LINUX_DEP_LIB("freetype");
+#include <errno.h>
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <unistd.h>
 #include <fontconfig/fontconfig.h>
 #include <ft2build.h>
 #include FT_FREETYPE_H
@@ -294,6 +297,19 @@ bool ui_text_begin_frame(UiText *t) {
     return true;
 }
 
+// Splits a font file spec of the form "path#index" at its '#' and returns the index: the face in a
+// collection, with a variable font's named instance in the high 16 bits. Without digits after a '#',
+// or with a file of the whole name, 'spec' stays as it is and names the first face.
+long ui_text_face_index(char *spec) {
+    char *mark = strrchr(spec, '#');
+    if (!mark || !mark[1] || mark[1 + strspn(mark + 1, "0123456789")] || access(spec, F_OK) == 0) return 0;
+    errno = 0;
+    long index = strtol(mark + 1, NULL, 10);
+    if (errno != 0 || index > INT_MAX) return 0;
+    *mark = 0;
+    return index;
+}
+
 bool ui_text_register_face(UiText *t, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight) {
     if (!t || face < UI_FACE_USER || face >= UI_FACE_SLOTS || !spec || spec_len == 0 || spec_len >= PATH_CAP) return false;
     if (memchr(spec, 0, (size_t)spec_len) != NULL) return false;
@@ -302,11 +318,13 @@ bool ui_text_register_face(UiText *t, uint32_t face, const uint8_t *spec, uint64
     name[spec_len] = 0;
     FaceFile found = { .set = false };
     if (memchr(name, '/', (size_t)spec_len)) {
-        // A spec with a slash is a font file; it counts only when FreeType opens a face in it.
+        // A spec with a slash is a font file; it counts only when FreeType opens its face.
+        long index = ui_text_face_index(name);
         FT_Face probe = NULL;
-        if (FT_New_Face(t->ft, name, 0, &probe) == 0) {
+        if (FT_New_Face(t->ft, name, index, &probe) == 0) {
             FT_Done_Face(probe);
             snprintf(found.path, sizeof(found.path), "%s", name);
+            found.index = (int)index;
             found.set = true;
         }
     } else {
@@ -1346,6 +1364,10 @@ bool ui_text_begin_frame(UiText *t) {
     return false;
 }
 
+long ui_text_face_index(char *spec) {
+    (void)spec;
+    return 0;
+}
 bool ui_text_register_face(UiText *t, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight) {
     (void)t; (void)face; (void)spec; (void)spec_len; (void)weight;
     errno = ENOSYS;

@@ -2321,14 +2321,19 @@ static bool ui_measure_fc_find(const char *object, const char *name, int weight,
 static bool ui_measure_resolve_spec(FT_Library ft, const char *name, size_t len, uint32_t weight, bool allow_alias, MeasureFaceFile *out) {
     memset(out, 0, sizeof(*out));
     if (memchr(name, '/', len) != NULL) {
+        char file[MEASURE_PATH_CAP];
+        if (len >= sizeof(file)) return false;
+        memcpy(file, name, len);
+        file[len] = '\0';
+        long index = ui_text_face_index(file);
         FT_Face probe = NULL;
-        if (FT_New_Face(ft, name, 0, &probe) == 0) {
+        if (FT_New_Face(ft, file, index, &probe) == 0) {
             FT_Done_Face(probe);
-            if (len < sizeof(out->path)) {
-                memcpy(out->path, name, len);
-                out->path[len] = '\0';
-                out->path_hash = ui_measure_fnv1a((const uint8_t *)out->path, len);
-                out->face_ix = 0;
+            size_t file_len = strlen(file);
+            if (file_len < sizeof(out->path)) {
+                memcpy(out->path, file, file_len + 1u);
+                out->path_hash = ui_measure_fnv1a((const uint8_t *)out->path, file_len);
+                out->face_ix = (int)index;
                 out->set = true;
                 return true;
             }

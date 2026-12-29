@@ -165,6 +165,8 @@ void           ui_text_set_scale(UiText *t, float scale);
 // Starts the atlas over, and answers true, when a glyph has not fit or the scale or a face has changed
 // since the last call; every glyph shaped before it must be shaped again.
 bool           ui_text_begin_frame(UiText *t);
+// The face a font file spec "path#index" names, cutting 'spec' down to its path; see text_linux.c.
+long           ui_text_face_index(char *spec);
 bool           ui_text_register_face(UiText *t, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight);
 // Shapes the runs of one layer into glyphs from out[start], each glyph clipped by a rect this
 // appends to clips; answers how many glyphs it wrote.
