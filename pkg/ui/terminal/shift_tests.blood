@@ -364,3 +364,29 @@ test "turning the content shift off drops the line above's image and releases it
     s.plan_media_sync(mut ops)
     assert ops.len() == 1u64 && (ops[0u64] is .Release { .. })
 }
+
+test "a content shift over one cell counts as one cell" {
+    let cell: PaneState = shf_history()
+    cell.set_content_shift(20.0)
+    let more: PaneState = shf_history()
+    more.set_content_shift(100.0)
+    let (w1, sh1) = shf_frame(move cell)
+    let (w2, sh2) = shf_frame(move more)
+    assert shf_same_frame(sh1, sh2)
+    w1.close()
+    w2.close()
+}
+
+test "a negative, NaN or infinite content shift counts as zero" {
+    let zero: f32 = 0.0
+    let cases: [f32; 4] = [0.0 - 10.0, zero / zero, 1.0 / zero, 0.0 - 1.0 / zero]
+    for pt in cases {
+        let s: PaneState = shf_history()
+        s.set_content_shift(pt)
+        let (w1, sh1) = shf_frame(shf_history())
+        let (w2, sh2) = shf_frame(move s)
+        assert shf_same_frame(sh1, sh2)
+        w1.close()
+        w2.close()
+    }
+}
