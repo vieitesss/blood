@@ -710,19 +710,44 @@ static void ptr_button(void *d, struct wl_pointer *p, uint32_t ser, uint32_t t, 
     }
 }
 // Wayland scrolls down by positive points; the Mac's deltas run the other way, a wheel notch at 24.
+// Sends what one frame told of the vertical scroll: its source comes in no set order with its movement.
+static void axis_flush(LinuxShell *s) {
+    bool finger = s->axis_source == WL_POINTER_AXIS_SOURCE_FINGER;
+    bool fine = finger || s->axis_source == WL_POINTER_AXIS_SOURCE_CONTINUOUS;
+    uint32_t precise = fine ? UI_WHEEL_PRECISE : 0u;
+    if (s->axis_moved) {
+        double dy = -s->axis_dy * (fine ? 1.0 : 2.4);
+        ui_linux_push(s, (HostEvent){ .kind = EV_SCROLL, .mods = xkb_mods(s->xkb_st) | precise, .b = clamp_fp16(dy), .t_ns = mono_ns() });
+        s->finger_scrolling = finger;
+    }
+    // Fingers that lift after moving the view end their scroll.
+    if (s->axis_stopped && s->finger_scrolling) {
+        uint32_t ended = UI_WHEEL_PRECISE | (UI_WHEEL_PHASE_ENDED << UI_WHEEL_PHASE_SHIFT);
+        ui_linux_push(s, (HostEvent){ .kind = EV_SCROLL, .mods = xkb_mods(s->xkb_st) | ended, .t_ns = mono_ns() });
+        s->finger_scrolling = false;
+    }
+    s->axis_dy = 0.0;
+    s->axis_moved = s->axis_stopped = false;
+    s->axis_source = WL_POINTER_AXIS_SOURCE_WHEEL;
+}
 static void ptr_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t axis, wl_fixed_t v) {
     (void)p; (void)t;
     LinuxShell *s = d;
     if (axis != WL_POINTER_AXIS_VERTICAL_SCROLL) return;
-    double dy = -wl_fixed_to_double(v) * (s->axis_fine ? 1.0 : 2.4);
-    ui_linux_push(s, (HostEvent){ .kind = EV_SCROLL, .mods = xkb_mods(s->xkb_st), .b = clamp_fp16(dy), .t_ns = mono_ns() });
+    s->axis_dy += wl_fixed_to_double(v);
+    s->axis_moved = true;
+    // A seat older than 5 sends no frames.
+    if (s->wl_seat_ver < 5u) axis_flush(s);
 }
-static void ptr_frame(void *d, struct wl_pointer *p) { (void)d; (void)p; }
+static void ptr_frame(void *d, struct wl_pointer *p) { (void)p; axis_flush(d); }
 static void ptr_source(void *d, struct wl_pointer *p, uint32_t source) {
     (void)p;
-    ((LinuxShell *)d)->axis_fine = source == WL_POINTER_AXIS_SOURCE_FINGER || source == WL_POINTER_AXIS_SOURCE_CONTINUOUS;
+    ((LinuxShell *)d)->axis_source = source;
 }
-static void ptr_stop(void *d, struct wl_pointer *p, uint32_t t, uint32_t axis) { (void)d; (void)p; (void)t; (void)axis; }
+static void ptr_stop(void *d, struct wl_pointer *p, uint32_t t, uint32_t axis) {
+    (void)p; (void)t;
+    if (axis == WL_POINTER_AXIS_VERTICAL_SCROLL) ((LinuxShell *)d)->axis_stopped = true;
+}
 static void ptr_discrete(void *d, struct wl_pointer *p, uint32_t axis, int32_t v) { (void)d; (void)p; (void)axis; (void)v; }
 static const struct wl_pointer_listener ptr_l = {
     .enter = ptr_enter, .leave = ptr_leave, .motion = ptr_motion, .button = ptr_button, .axis = ptr_axis,

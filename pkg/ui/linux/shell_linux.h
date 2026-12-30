@@ -184,7 +184,10 @@ typedef struct LinuxShell {
     bool                  pending_full;
     bool                  acked_full; // the last acked configure was fullscreen
     double                ptr_x, ptr_y;
-    bool                  axis_fine;
+    // The vertical scroll of the pointer frame being read, and whether fingers have one under way.
+    double                axis_dy;
+    uint32_t              axis_source;
+    bool                  axis_moved, axis_stopped, finger_scrolling;
 
     // Keyboard: xkbcommon state, and key repeat on Wayland (X11 repeats on its own).
     struct xkb_context   *xkb_ctx;
