@@ -1726,6 +1726,7 @@ priv fn rn_emit_row<Msg>(
                 let (run_fg, _) = rn_resolve_run_colors(state.snap_palette, state.min_contrast, run.style, base_fg, base_bg)
                 let fg: Srgb = inverted ?? run_fg
                 if run.pinned {
+                    // `state.media`, not `media`: only it holds the custom glyphs, also for the line above.
                     rn_collect_pinned_cell_art(mut v, run, row_idx, vis_cols, step_cw, ch, fg, method, unmerged_ri, wide_pua, state.media, bidi, mut vec_prims)
                 }
                 let skip_deco: bool = run.pinned && media.virtual_runs.len() > 0u64 && rn_run_is_all_placeholder(media, row_idx, run.start_col, r_end)

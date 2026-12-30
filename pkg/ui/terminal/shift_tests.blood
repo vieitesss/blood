@@ -396,3 +396,17 @@ test "a negative, NaN or infinite content shift counts as zero" {
         w2.close()
     }
 }
+
+test "a custom glyph on the line above gets no cell art drawn over it" {
+    let s: PaneState = small_pane()
+    // U+E0B0 is also a cell-art code point; registered as a custom glyph, only the glyph is drawn.
+    feed(mut s, "\x1b_25a1;r;cp=e0b0;")
+    feed(mut s, prt_TRIANGLE_GLYF_B64)
+    feed(mut s, "\x1b\\L0\r\nL1\r\nL2\r\n\u{e0b0}\r\nL4\r\nL5\r\nL6\r\nL7")
+    s.set_content_shift(20.0)
+    sync_media(mut s)
+    let (w, sh) = frame_of(move s)
+    assert sh.core.fb.images.len() == 1u64
+    assert sh.core.fb.tris.len() == 0u64
+    w.close()
+}
