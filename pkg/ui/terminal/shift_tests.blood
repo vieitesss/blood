@@ -348,3 +348,19 @@ test "content and cursor shifts add up, on every line the cursor touches" {
     assert shf_inverted(w, sh, "L4", 4.0, 16.0, 10.0, 5.0) == 1u64
     w.close()
 }
+
+test "turning the content shift off drops the line above's image and releases its texture" {
+    let s: PaneState = shf_pane()
+    // A 2x2-cell image on L3 and L4, a pixel row each (so a texture each), then enough lines to leave L3 just above the view.
+    shf_feed(mut s, "L0\r\nL1\r\nL2\r\nL3 ")
+    shf_feed(mut s, "\x1b_Ga=T,i=1,f=32,s=1,v=2,c=2,r=2,C=1,q=2;/wAA//8AAP8=\x1b\\")
+    shf_feed(mut s, "\r\nL4\r\nL5\r\nL6\r\nL7")
+    s.set_content_shift(10.0)
+    shf_sync_media(mut s)
+    assert s.media.draws.len() == 2u64
+    s.set_content_shift(0.0)
+    assert s.media.draws.len() == 1u64 && s.has_pending_media_sync()
+    let ops: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
+    s.plan_media_sync(mut ops)
+    assert ops.len() == 1u64 && (ops[0u64] is .Release { .. })
+}

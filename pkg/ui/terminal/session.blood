@@ -682,6 +682,16 @@ pub fn PaneState.set_content_shift(mut state: PaneState, pt: f32) {
     state.content_shift_pt = shift
     if !(shift > 0.0) {
         state.above.ready = false
+        // Its images are the draws above the grid, appended last: drop them and retire their textures.
+        let kept: u64 = state.media.draws.len()
+        while kept > 0u64 && state.media.draws[kept - 1u64].y_pt < 0.0 {
+            kept -= 1u64
+            state.media_cache.retire(state.media.draws[kept].tex_key)
+        }
+        if kept < state.media.draws.len() {
+            state.media.draws.truncate(kept)
+            state.media.needs_sync = true
+        }
     } else if was_off && !state.snap_dirty && state.sync_hold_since_ns is .None {
         // A held or deferred frame picks the line up at its next refresh, with the rest of it.
         se_capture_above(mut state)

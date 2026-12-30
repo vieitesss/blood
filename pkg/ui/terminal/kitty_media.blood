@@ -176,6 +176,7 @@ pub struct MediaCache {
     priv replaced_kitty_keys: Vec<MediaTexKey>,
     priv retry_on_upload_fail: bool,
     priv fb_blocked_full: bool,
+    priv retired: Vec<MediaTexKey>,
 }
 
 @derive(Copy, Eq)
@@ -341,6 +342,7 @@ pub fn MediaCache.with_budget(
         replaced_kitty_keys: Vec.new<MediaTexKey>(),
         retry_on_upload_fail: false,
         fb_blocked_full: false,
+        retired: Vec.new<MediaTexKey>(),
     }
 }
 
@@ -844,6 +846,21 @@ pub fn plan_media_sync(
         }
         gi += 1u64
     }
+
+    // Release retired textures that nothing in this frame touched.
+    let ri: u64 = cache.slots.len()
+    while cache.retired.len() > 0u64 && ri > 0u64 {
+        ri -= 1u64
+        let slot: KmSlot = cache.slots[ri]
+        if slot.last_used != now_tick && km_contains_key(cache.retired.view_of(), slot.key) {
+            let _ = cache.slots.try_remove(ri)
+            if !slot.image_id.is_none() {
+                ops.push(MediaGpuOp.Release { image_id: slot.image_id })
+                released_any_slot = true
+            }
+        }
+    }
+    cache.retired.clear()
 
     // 3. When the Kitty store mutated, release stale untouched slots that no draw can reuse via Replace.
     if kitty_rev_changed {
@@ -1473,6 +1490,11 @@ pub fn commit_media_sync(mut cache: MediaCache, results: [MediaUploadResult]) {
     if (resume_fb_freed || resume_fb_new) && km_has_fallback_room(cache, cache.tick) {
         cache.deferred_pending = true
     }
+}
+
+/// Marks a texture the pane stopped drawing: the next plan releases it unless something still shows it.
+fn MediaCache.retire(mut cache: MediaCache, key: MediaTexKey) {
+    cache.retired.push(key)
 }
 
 /// Plan `Release` ops for every uploaded GPU texture in `cache` and clear it.
