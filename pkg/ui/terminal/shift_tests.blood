@@ -222,10 +222,16 @@ test "a selection and an image that cross the top edge move with their lines" {
     w.close()
 }
 
+/// Whether some quad shows exactly this rect once its clip has cut it.
 priv fn shf_has_quad(sh: ui.Window, x: f32, y: f32, width: f32, height: f32) -> bool {
     for q in sh.core.fb.quads {
         let r = std.simd.f32x4.to_array(q.rect)
-        if r[0u64] == x && r[1u64] == y && r[2u64] == width && r[3u64] == height {
+        let c = std.simd.f32x4.to_array(q.clip)
+        let left: f32 = if r[0u64] > c[0u64] { r[0u64] } else { c[0u64] }
+        let top: f32 = if r[1u64] > c[1u64] { r[1u64] } else { c[1u64] }
+        let right: f32 = if r[0u64] + r[2u64] < c[0u64] + c[2u64] { r[0u64] + r[2u64] } else { c[0u64] + c[2u64] }
+        let bottom: f32 = if r[1u64] + r[3u64] < c[1u64] + c[3u64] { r[1u64] + r[3u64] } else { c[1u64] + c[3u64] }
+        if left == x && top == y && right - left == width && bottom - top == height {
             return true
         }
     }

@@ -2261,30 +2261,29 @@ priv fn rn_emit_shifted_cursor<Msg>(mut v: ui.View<Msg>, state: PaneState, pad_x
         let clip_st: ui.StyleId = v.style(ui.Style { clip_children: true })
         v.stack("grid", ui.Box { style: clip_st, w: .Fixed { pt: grid_w }, h: .Fixed { pt: grid_h } }) { mut v =>
             v.col("mark", ui.Box { style: clip_st, w: .Fixed { pt: grid_w }, h: .Fixed { pt: grid_h } }) { mut v =>
-                let mark: ui.PaintRect = if block {
-                    let x0: f32 = rn_safe_nonneg(x)
-                    let y0: f32 = rn_safe_nonneg(y)
-                    let x1: f32 = if x + step_cw < grid_w { x + step_cw } else { grid_w }
-                    let y1: f32 = if y + ch < grid_h { y + ch } else { grid_h }
-                    ui.PaintRect { at: ui.Rect.new(x0, y0, x1 - x0, y1 - y0), fill: srgb_to_ui(eff_cursor, 1.0) }
-                } else {
-                    rn_cursor_mark(state.focused, shape, x, y, step_cw, ch, eff_cursor)
-                }
-                let _ = v.paint_rect(mark)
+                let _ = v.paint_rect(rn_cursor_mark(state.focused, shape, x, y, step_cw, ch, eff_cursor))
             }
             if block {
-                let rows: u64 = state.snap.rows.len()
-                if rn_content_shift(state, ch) > 0.0 {
+                let shift: f32 = rn_content_shift(state, ch)
+                if shift > 0.0 {
                     rn_emit_cursor_line(mut v, state, state.above.snap, state.above.media, state.above.unmerged_ri.view_of(), state.above.wide_pua.view_of(), 0u64, true, x, y, step_cw)
                 }
-                let r: u64 = 0u64
-                while r < rows {
+                let (r, end): (u64, u64) = rn_rows_under(y, shift, ch, state.snap.rows.len())
+                while r < end {
                     rn_emit_cursor_line(mut v, state, state.snap, state.media, state.snap_unmerged_ri.view_of(), state.snap_wide_pua.view_of(), r, false, x, y, step_cw)
                     r += 1u64
                 }
             }
         }
     }
+}
+
+/// The viewport rows `from ..< to` under a block one cell high at `y`: at most two.
+priv fn rn_rows_under(y: f32, shift: f32, ch: f32, rows: u64) -> (u64, u64) {
+    let at: f32 = (y - shift) / ch
+    let from: u64 = std.f32.floor(at).to_u32_sat().to_u64()
+    let to: u64 = (std.f32.ceil(at) + 1.0).to_u32_sat().to_u64()
+    (if from < rows { from } else { rows }, if to < rows { to } else { rows })
 }
 
 /// Top of a line in grid points; the line above the viewport comes before row 0.
