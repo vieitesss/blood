@@ -1884,35 +1884,6 @@ priv fn rn_run_is_all_placeholder(media: MediaSnapshot, row_idx: u64, start_col:
 
 
 
-/// The viewport's rows, top down.
-priv fn rn_emit_rows<Msg>(
-    mut v: ui.View<Msg>,
-    state: PaneState,
-    cols: u64,
-    cw: f32,
-    ch: f32,
-    baseline_ratio: f32,
-    font_size_pt: f32,
-    base_fg: Srgb,
-    base_bg: Srgb,
-    eff_cursor: Srgb,
-    eff_cursor_text: Srgb,
-    method: ui.tokens.WidthMethod,
-    unmerged_ri: [u64],
-    wide_pua: [u64],
-    line_sr: u64,
-    line_er: u64,
-    mut match_cursor: u64,
-    mut fallback_budget: u64,
-) {
-    let rows: u64 = state.snap.rows.len()
-    let r: u64 = 0u64
-    while r < rows {
-        rn_emit_row(mut v, state, r, cols, cw, ch, baseline_ratio, font_size_pt, base_fg, base_bg, eff_cursor, eff_cursor_text, method, unmerged_ri, wide_pua, line_sr, line_er, mut match_cursor, mut fallback_budget, state.snap, state.media, false, .None)
-        r += 1u64
-    }
-}
-
 /// Resolves `(base_fg, base_bg, eff_cursor, eff_cursor_text)` and `(line_sr, line_er)` shared
 /// between `view_pane` and `rn_collect_want_glyphs` so glyph texture keys always match.
 priv fn rn_pane_palette_and_lines(state: PaneState) -> (Srgb, Srgb, Srgb, Srgb, u64, u64) {
@@ -2074,21 +2045,55 @@ priv fn rn_content_shift(state: PaneState, ch: f32) -> f32 {
     }
 }
 
-/// Opens a box clipped to the grid whose content is drawn `shift` points down with one extra cell
-/// height above, so it starts at `shift - ch`. Padding cannot be negative; an overflowing column
-/// justified to its end can be. Close with `rn_close_shifted`.
-priv fn rn_open_shifted<Msg>(mut v: ui.View<Msg>, key: str, grid_w: f32, grid_h: f32, ch: f32, shift: f32) -> (ui.Group, ui.Group, ui.Group) {
-    let clip_st: ui.StyleId = v.style(ui.Style { clip_children: true })
-    let clip = v.open_stack(key, ui.Box { style: clip_st, w: .Fixed { pt: grid_w }, h: .Fixed { pt: grid_h } })
-    let down = v.open_col("shift", ui.Box { w: .Fixed { pt: grid_w }, h: .Fixed { pt: grid_h + shift }, justify: .End })
-    let lines = v.open_col("lines", ui.Box { w: .Fixed { pt: grid_w }, h: .Fixed { pt: grid_h + ch } })
-    (move clip, move down, move lines)
+/// How `rn_shifted` lays out what its body declares.
+@derive(Copy)
+priv enum RnLayout {
+    Col,
+    Stack,
 }
 
-priv fn rn_close_shifted<Msg>(mut v: ui.View<Msg>, move clip: ui.Group, move down: ui.Group, move lines: ui.Group) {
-    v.end(move lines)
-    v.end(move down)
-    v.end(move clip)
+/// `v.col` or `v.stack`, as `layout` says. With a `shift`, what `body` declares is clipped to the
+/// grid and drawn `shift` points down with room for one more line above, so it starts at
+/// `shift - ch`: padding cannot be negative, but a column overflowing from its end can.
+@inline
+priv fn rn_shifted<Msg>(mut v: ui.View<Msg>, key: str, b: ui.Box, layout: RnLayout, grid_w: f32, grid_h: f32, ch: f32, shift: f32, body: |mut ui.View<Msg>| -> ()) {
+    let outer: ui.Group = match layout {
+        .Col => v.open_col(key, b),
+        .Stack => v.open_stack(key, b),
+    }
+    defer v.end(move outer)
+    let shifted: bool = shift > 0.0
+    let clip: Option<ui.Group> = if shifted {
+        let clip_st: ui.StyleId = v.style(ui.Style { clip_children: true })
+        .Some(v.open_stack("shift_clip", ui.Box { style: clip_st, w: .Fixed { pt: grid_w }, h: .Fixed { pt: grid_h } }))
+    } else {
+        .None
+    }
+    defer rn_end_opened(mut v, move clip)
+    let down: Option<ui.Group> = if shifted {
+        .Some(v.open_col("shift", ui.Box { w: .Fixed { pt: grid_w }, h: .Fixed { pt: grid_h + shift }, justify: .End }))
+    } else {
+        .None
+    }
+    defer rn_end_opened(mut v, move down)
+    let lines: Option<ui.Group> = if shifted {
+        let tall: ui.Box = ui.Box { w: .Fixed { pt: grid_w }, h: .Fixed { pt: grid_h + ch } }
+        .Some(match layout {
+            .Col => v.open_col("lines", tall),
+            .Stack => v.open_stack("lines", tall),
+        })
+    } else {
+        .None
+    }
+    defer rn_end_opened(mut v, move lines)
+    body(mut v)
+}
+
+priv fn rn_end_opened<Msg>(mut v: ui.View<Msg>, move g: Option<ui.Group>) {
+    match move g {
+        .Some(open) => v.end(move open),
+        .None => {}
+    }
 }
 
 priv fn rn_emit_kitty_layer<Msg>(
@@ -2135,56 +2140,43 @@ priv fn rn_emit_kitty_layer<Msg>(
         v.decorative()
         let ch: f32 = rn_safe_pos(state.metrics.cell_h, rn_SAFE_CELL_H)
         let shift: f32 = rn_content_shift(state, ch)
-        if shift > 0.0 {
-            let (clip, down, lines) = rn_open_shifted(mut v, "clip", grid_w, grid_h, ch, shift)
-            v.stack("images", ui.Box { w: .Fixed { pt: grid_w }, h: .Fixed { pt: grid_h + ch } }) { mut v =>
-                rn_emit_kitty_draws(mut v, state, want_fg, overlay, ch, true)
+        // Shifted, the line above's draws have negative `y_pt`, so all draws start one cell lower.
+        let y_off: f32 = if shift > 0.0 { ch } else { 0.0 }
+        rn_shifted(mut v, "clip", ui.Box {
+            style: v.style(ui.Style { clip_children: true }),
+            w: .Fixed { pt: grid_w },
+            h: .Fixed { pt: grid_h },
+        }, .Stack, grid_w, grid_h, ch, shift) { mut v =>
+            v.decorative()
+            let img_st: ui.StyleId = if overlay {
+                v.style(ui.Style { overlay: true, blocks_input: false })
+            } else {
+                ui.StyleId.none()
             }
-            rn_close_shifted(mut v, move clip, move down, move lines)
-        } else {
-            v.stack("clip", ui.Box {
-                style: v.style(ui.Style { clip_children: true }),
-                w: .Fixed { pt: grid_w },
-                h: .Fixed { pt: grid_h },
-            }) { mut v =>
-                v.decorative()
-                rn_emit_kitty_draws(mut v, state, want_fg, overlay, 0.0, false)
-            }
-        }
-    }
-}
-
-/// `y_off` moves every draw down. Draws with a negative `y_pt` belong to the line above and are
-/// drawn only while the content is shifted.
-priv fn rn_emit_kitty_draws<Msg>(mut v: ui.View<Msg>, state: PaneState, want_fg: bool, overlay: bool, y_off: f32, shifted: bool) {
-    let img_st: ui.StyleId = if overlay {
-        v.style(ui.Style { overlay: true, blocks_input: false })
-    } else {
-        ui.StyleId.none()
-    }
-    let n: u64 = state.media.draws.len()
-    let i: u64 = 0u64
-    while i < n {
-        if (state.media.draws[i].z_index >= 0i32) == want_fg && (shifted || !(state.media.draws[i].y_pt < 0.0)) {
-            if state.media_cache.lookup(state.media.draws[i].tex_key) is .Some(img_id) {
-                let w_pt: f32 = state.media.draws[i].w_pt
-                let h_pt: f32 = state.media.draws[i].h_pt
-                if std.f32.is_finite(w_pt) && std.f32.is_finite(h_pt) && w_pt > 0.0 && h_pt > 0.0 {
-                    let ix: f32 = rn_safe_nonneg(state.media.draws[i].x_pt)
-                    let iy: f32 = rn_safe_nonneg(state.media.draws[i].y_pt + y_off)
-                    v.col_ix(i, ui.Box {
-                        style: v.style(ui.Style {
-                            pad: ui.Insets { left: ix, top: iy, right: 0.0, bottom: 0.0 },
-                        }),
-                        w: .Fill,
-                        h: .Fill,
-                    }) { mut v =>
-                        v.image_styled("im", ui.Size { w: w_pt, h: h_pt }, img_id, img_st)
+            let i: u64 = 0u64
+            while i < n {
+                if (state.media.draws[i].z_index >= 0i32) == want_fg {
+                    if state.media_cache.lookup(state.media.draws[i].tex_key) is .Some(img_id) {
+                        let w_pt: f32 = state.media.draws[i].w_pt
+                        let h_pt: f32 = state.media.draws[i].h_pt
+                        if std.f32.is_finite(w_pt) && std.f32.is_finite(h_pt) && w_pt > 0.0 && h_pt > 0.0 {
+                            let ix: f32 = rn_safe_nonneg(state.media.draws[i].x_pt)
+                            let iy: f32 = rn_safe_nonneg(state.media.draws[i].y_pt + y_off)
+                            v.col_ix(i, ui.Box {
+                                style: v.style(ui.Style {
+                                    pad: ui.Insets { left: ix, top: iy, right: 0.0, bottom: 0.0 },
+                                }),
+                                w: .Fill,
+                                h: .Fill,
+                            }) { mut v =>
+                                v.image_styled("im", ui.Size { w: w_pt, h: h_pt }, img_id, img_st)
+                            }
+                        }
                     }
                 }
+                i += 1u64
             }
         }
-        i += 1u64
     }
 }
 
@@ -2331,7 +2323,7 @@ priv fn rn_emit_cursor_line<Msg>(
         let clip_st: ui.StyleId = v.style(ui.Style { clip_children: true })
         v.col("window", ui.Box { style: clip_st, w: .Fixed { pt: x1 - x0 }, h: .Fixed { pt: y1 - y0 } }) { mut v =>
             // Ends at the line's right and bottom edges, which puts its left and top at or before
-            // the window's: the negative offset `rn_open_shifted` also relies on.
+            // the window's: the negative offset `rn_shifted` also relies on.
             v.col("back", ui.Box { w: .Fixed { pt: grid_w - x0 }, h: .Fixed { pt: top + ch - y0 }, justify: .End, align: .End }) { mut v =>
                 rn_emit_row(mut v, state, row_idx, cols, cw, ch, baseline_ratio, font_size_pt, base_fg, base_bg, eff_cursor, eff_cursor_text, state.snap_width_method, unmerged_ri, wide_pua, 0u64, 0u64, mut match_cursor, mut fallback_budget, snap, media, above, .Some(eff_cursor_text))
             }
@@ -3201,7 +3193,7 @@ pub fn view_pane<Msg>(state: PaneState, mut v: ui.View<Msg>) {
         }
 
         // Terminal grid.
-        v.col("term_grid", ui.Box {
+        rn_shifted(mut v, "term_grid", ui.Box {
             style: v.style(ui.Style {
                 pad: ui.Insets.xy(pad_x, pad_y),
                 clip_children: true,
@@ -3209,15 +3201,39 @@ pub fn view_pane<Msg>(state: PaneState, mut v: ui.View<Msg>) {
             w: .Fill,
             h: .Fill,
             gap: 0.0,
-        }) { mut v =>
+        }, .Col, grid_w, grid_h, ch, shift) { mut v =>
+            // The line above goes first: the search matches are walked top down.
             if shift > 0.0 {
-                let (clip, down, lines) = rn_open_shifted(mut v, "term_shift", grid_w, grid_h, ch, shift)
-                // The line above goes first: the search matches are walked top down.
                 rn_emit_row(mut v, state, 0u64, cols, cw, ch, baseline_ratio, font_size_pt, base_fg, base_bg, eff_cursor, eff_cursor_text, method, state.above.unmerged_ri.view_of(), state.above.wide_pua.view_of(), line_sr, line_er, mut match_cursor, mut fallback_budget, state.above.snap, state.above.media, true, .None)
-                rn_emit_rows(mut v, state, cols, cw, ch, baseline_ratio, font_size_pt, base_fg, base_bg, eff_cursor, eff_cursor_text, method, unmerged_ri, wide_pua, line_sr, line_er, mut match_cursor, mut fallback_budget)
-                rn_close_shifted(mut v, move clip, move down, move lines)
-            } else {
-                rn_emit_rows(mut v, state, cols, cw, ch, baseline_ratio, font_size_pt, base_fg, base_bg, eff_cursor, eff_cursor_text, method, unmerged_ri, wide_pua, line_sr, line_er, mut match_cursor, mut fallback_budget)
+            }
+            let r: u64 = 0u64
+            while r < rows {
+                rn_emit_row(
+                    mut v,
+                    state,
+                    r,
+                    cols,
+                    cw,
+                    ch,
+                    baseline_ratio,
+                    font_size_pt,
+                    base_fg,
+                    base_bg,
+                    eff_cursor,
+                    eff_cursor_text,
+                    method,
+                    unmerged_ri,
+                    wide_pua,
+                    line_sr,
+                    line_er,
+                    mut match_cursor,
+                    mut fallback_budget,
+                    state.snap,
+                    state.media,
+                    false,
+                    .None,
+                )
+                r += 1u64
             }
         }
 
