@@ -1916,122 +1916,124 @@ priv fn rn_pane_palette_and_lines(state: PaneState) -> (Srgb, Srgb, Srgb, Srgb, 
 
 /// Collects the deduplicated custom-glyph texture descriptors needed to render `state.snap`.
 /// Zero work and zero allocations when no custom glyphs are registered.
-fn rn_collect_want_glyphs(state: PaneState, mut out: Vec<WantGlyphTex>) {
-    if state.media.glyph_entries.len() == 0u64 {
-        return
-    }
-    let cw: f32 = rn_safe_pos(state.metrics.cell_w, rn_SAFE_CELL_W)
-    let ch: f32 = rn_safe_pos(state.metrics.cell_h, rn_SAFE_CELL_H)
-    let ascent_pt: f32 = rn_safe_ascent(ch, state.metrics.ascent)
-    let scale_factor: f32 = rn_safe_scale(state.metrics.scale_factor)
-    let rows: u64 = state.snap.rows.len()
-    // Lines a shifted block cursor touches also need their glyphs in the cursor's text ink.
-    let block_top: Option<f32> = match rn_shifted_cursor(state) {
-        .Some((_, y, _, shape)) => if state.focused && (shape is vt.CursorShape.Block) { .Some(y) } else { .None },
-        .None => .None,
-    }
-    let row_idx: u64 = 0u64
-    while row_idx < rows {
-        rn_collect_row_glyphs(state, mut out, state.snap, state.media, state.snap_unmerged_ri.view_of(), state.snap_wide_pua.view_of(), row_idx, false, cw, ch, ascent_pt, scale_factor, false)
-        if block_top is .Some(y) && (y - rn_line_top(state, row_idx, false, ch)).abs() < ch {
-            rn_collect_row_glyphs(state, mut out, state.snap, state.media, state.snap_unmerged_ri.view_of(), state.snap_wide_pua.view_of(), row_idx, false, cw, ch, ascent_pt, scale_factor, true)
-        }
-        row_idx += 1u64
-    }
-    if rn_content_shift(state, ch) > 0.0 {
-        rn_collect_row_glyphs(state, mut out, state.above.snap, state.above.media, state.above.unmerged_ri.view_of(), state.above.wide_pua.view_of(), 0u64, true, cw, ch, ascent_pt, scale_factor, false)
-        if block_top is .Some(y) && (y - rn_line_top(state, 0u64, true, ch)).abs() < ch {
-            rn_collect_row_glyphs(state, mut out, state.above.snap, state.above.media, state.above.unmerged_ri.view_of(), state.above.wide_pua.view_of(), 0u64, true, cw, ch, ascent_pt, scale_factor, true)
-        }
-    }
-    km_dedup_want_glyphs(mut out)
-}
-
-priv fn rn_collect_row_glyphs(
+/// Wants the custom glyphs on lines `from ..< to` of `snap`: the viewport, or with `above` the line
+/// over it. `inverted` wants them in the block cursor's text ink, as they show through a shifted one.
+priv fn rn_collect_line_glyphs(
     state: PaneState,
     mut out: Vec<WantGlyphTex>,
     snap: vt.Snapshot,
     media: MediaSnapshot,
     unmerged_ri: [u64],
     wide_pua: [u64],
-    row_idx: u64,
+    from: u64,
+    to: u64,
     above: bool,
-    cw: f32,
-    ch: f32,
-    ascent_pt: f32,
-    scale_factor: f32,
     inverted: bool,
 ) {
+    let cw: f32 = rn_safe_pos(state.metrics.cell_w, rn_SAFE_CELL_W)
+    let ch: f32 = rn_safe_pos(state.metrics.cell_h, rn_SAFE_CELL_H)
+    let ascent_pt: f32 = rn_safe_ascent(ch, state.metrics.ascent)
+    let scale_factor: f32 = rn_safe_scale(state.metrics.scale_factor)
     let (base_fg, base_bg, _, eff_cursor_text, line_sr, line_er) = rn_pane_palette_and_lines(state)
     let method: ui.tokens.WidthMethod = state.snap_width_method
     let has_virtual: bool = media.virtual_runs.len() > 0u64
     let cols: u64 = state.snap.size.cols
-    let row: vt.RowSnapshot = snap.rows[row_idx]
-    let line_size: vt.LineSize = row.line_size
-    let is_dw: bool = !(line_size is vt.LineSize.Single)
-    let step_cw: f32 = if is_dw { cw * 2.0 } else { cw }
-    let vis_cols: u64 = vt.line_size_effective_cols(cols, line_size)
-    let abs_row: u64 = rn_viewport_abs_row(snap, row_idx)
-    let sel_span: Option<(u64, u64)> = match state.selection_fg_override {
-        .Some(_) => match state.selection {
-            .Some(sel) => rn_selection_span_in(snap, method, unmerged_ri, wide_pua, sel, row_idx, abs_row, cols, line_sr, line_er),
+    let row_idx: u64 = from
+    while row_idx < to {
+        let row: vt.RowSnapshot = snap.rows[row_idx]
+        let line_size: vt.LineSize = row.line_size
+        let is_dw: bool = !(line_size is vt.LineSize.Single)
+        let step_cw: f32 = if is_dw { cw * 2.0 } else { cw }
+        let vis_cols: u64 = vt.line_size_effective_cols(cols, line_size)
+        let abs_row: u64 = rn_viewport_abs_row(snap, row_idx)
+        let sel_span: Option<(u64, u64)> = match state.selection_fg_override {
+            .Some(_) => match state.selection {
+                .Some(sel) => rn_selection_span_in(snap, method, unmerged_ri, wide_pua, sel, row_idx, abs_row, cols, line_sr, line_er),
+                .None => .None,
+            },
             .None => .None,
-        },
+        }
+        let block_cursor_col: Option<u64> = match state.snap.cursor {
+            .Visible { row: cr, col: cc, shape, blink } => {
+                let visible_now: bool = rn_cursor_visible_now(state, blink)
+                if !above && !rn_cursor_shifted(state) && cr == row_idx && cc < vis_cols && visible_now && state.focused && (shape is vt.CursorShape.Block) {
+                    .Some(cc)
+                } else {
+                    .None
+                }
+            }
+            .Hidden | .ScrolledAway => .None,
+        }
+        for run in row.runs {
+            if !run.pinned || run.end_col <= run.start_col || run.start_col >= vis_cols || run.style.has_attr(vt.ATTR_HIDDEN) {
+                continue
+            }
+            let r_end: u64 = if run.end_col > vis_cols { vis_cols } else { run.end_col }
+            let (fg, _) = rn_resolve_run_colors(state.snap_palette, state.min_contrast, run.style, base_fg, base_bg)
+            let n: u64 = run.text.len()
+            let at: u64 = 0u64
+            let cur_col: u64 = run.start_col
+            while at < n && cur_col < r_end {
+                let next: u64 = se_next_pinned_cluster(run.text, at, n, method, row_idx, cur_col, unmerged_ri)
+                let (cp, cp_len) = se_decode_scalar(run.text, at, next)
+                let single_cp: bool = cp_len > 0u64 && at + cp_len == next
+                if has_virtual && cp == ui.tokens.KITTY_PLACEHOLDER && media.has_virtual_placeholder(row_idx, cur_col) {
+                    cur_col += 1u64
+                } else {
+                    let step: u64 = rn_cluster_width(run.text, at, next, row_idx, cur_col, method, wide_pua)
+                    if rn_is_custom_glyph_base(cp, cp_len, single_cp) && (state.media.find_glyph(cp) is .Some(ei)) {
+                        let box_w_pt: f32 = step.to_f32() * step_cw
+                        let (w_px, h_px): (u32, u32) = glyph_raster_dims(box_w_pt, ch, scale_factor)
+                        if w_px > 0u32 && h_px > 0u32 {
+                            let ink: Srgb = if inverted { eff_cursor_text } else { rn_effective_cell_ink(cur_col, step, fg, block_cursor_col, eff_cursor_text, sel_span, state.selection_fg_override) }
+                            // Keep the collected list independent of `failed_decode` so `plan_media_sync`'s
+                            // glyph-list fingerprint stays stable while skipping cached failures internally.
+                            let key: MediaTexKey = glyph_tex_key(cp, ink, w_px, h_px, ascent_pt, line_size, state.media.glyph_entries[ei].gen)
+                            out.push(WantGlyphTex {
+                                cp,
+                                fg: ink,
+                                box_w_pt,
+                                box_h_pt: ch,
+                                ascent_pt,
+                                scale_factor,
+                                line_size,
+                                tex_key: key,
+                            })
+                        }
+                    }
+                    cur_col += step
+                }
+                at = next
+            }
+        }
+        row_idx += 1u64
+    }
+}
+
+fn rn_collect_want_glyphs(state: PaneState, mut out: Vec<WantGlyphTex>) {
+    if state.media.glyph_entries.len() == 0u64 {
+        return
+    }
+    let ch: f32 = rn_safe_pos(state.metrics.cell_h, rn_SAFE_CELL_H)
+    let shift: f32 = rn_content_shift(state, ch)
+    let rows: u64 = state.snap.rows.len()
+    // Lines under a shifted block cursor also need their glyphs in the cursor's text ink.
+    let block_y: Option<f32> = match rn_shifted_cursor(state) {
+        .Some((_, y, _, shape)) => if state.focused && (shape is vt.CursorShape.Block) { .Some(y) } else { .None },
         .None => .None,
     }
-    let block_cursor_col: Option<u64> = match state.snap.cursor {
-        .Visible { row: cr, col: cc, shape, blink } => {
-            let visible_now: bool = rn_cursor_visible_now(state, blink)
-            if !above && !rn_cursor_shifted(state) && cr == row_idx && cc < vis_cols && visible_now && state.focused && (shape is vt.CursorShape.Block) {
-                .Some(cc)
-            } else {
-                .None
-            }
-        }
-        .Hidden | .ScrolledAway => .None,
+    rn_collect_line_glyphs(state, mut out, state.snap, state.media, state.snap_unmerged_ri.view_of(), state.snap_wide_pua.view_of(), 0u64, rows, false, false)
+    if block_y is .Some(y) {
+        let (from, to): (u64, u64) = rn_rows_under(y, shift, ch, rows)
+        rn_collect_line_glyphs(state, mut out, state.snap, state.media, state.snap_unmerged_ri.view_of(), state.snap_wide_pua.view_of(), from, to, false, true)
     }
-    for run in row.runs {
-        if !run.pinned || run.end_col <= run.start_col || run.start_col >= vis_cols || run.style.has_attr(vt.ATTR_HIDDEN) {
-            continue
-        }
-        let r_end: u64 = if run.end_col > vis_cols { vis_cols } else { run.end_col }
-        let (fg, _) = rn_resolve_run_colors(state.snap_palette, state.min_contrast, run.style, base_fg, base_bg)
-        let n: u64 = run.text.len()
-        let at: u64 = 0u64
-        let cur_col: u64 = run.start_col
-        while at < n && cur_col < r_end {
-            let next: u64 = se_next_pinned_cluster(run.text, at, n, method, row_idx, cur_col, unmerged_ri)
-            let (cp, cp_len) = se_decode_scalar(run.text, at, next)
-            let single_cp: bool = cp_len > 0u64 && at + cp_len == next
-            if has_virtual && cp == ui.tokens.KITTY_PLACEHOLDER && media.has_virtual_placeholder(row_idx, cur_col) {
-                cur_col += 1u64
-            } else {
-                let step: u64 = rn_cluster_width(run.text, at, next, row_idx, cur_col, method, wide_pua)
-                if rn_is_custom_glyph_base(cp, cp_len, single_cp) && (state.media.find_glyph(cp) is .Some(ei)) {
-                    let box_w_pt: f32 = step.to_f32() * step_cw
-                    let (w_px, h_px): (u32, u32) = glyph_raster_dims(box_w_pt, ch, scale_factor)
-                    if w_px > 0u32 && h_px > 0u32 {
-                        let ink: Srgb = if inverted { eff_cursor_text } else { rn_effective_cell_ink(cur_col, step, fg, block_cursor_col, eff_cursor_text, sel_span, state.selection_fg_override) }
-                        // Keep the collected list independent of `failed_decode` so `plan_media_sync`'s
-                        // glyph-list fingerprint stays stable while skipping cached failures internally.
-                        let key: MediaTexKey = glyph_tex_key(cp, ink, w_px, h_px, ascent_pt, line_size, state.media.glyph_entries[ei].gen)
-                        out.push(WantGlyphTex {
-                            cp,
-                            fg: ink,
-                            box_w_pt,
-                            box_h_pt: ch,
-                            ascent_pt,
-                            scale_factor,
-                            line_size,
-                            tex_key: key,
-                        })
-                    }
-                }
-                cur_col += step
-            }
-            at = next
+    if shift > 0.0 {
+        rn_collect_line_glyphs(state, mut out, state.above.snap, state.above.media, state.above.unmerged_ri.view_of(), state.above.wide_pua.view_of(), 0u64, 1u64, true, false)
+        if block_y is .Some(y) && (y - (shift - ch)).abs() < ch {
+            rn_collect_line_glyphs(state, mut out, state.above.snap, state.above.media, state.above.unmerged_ri.view_of(), state.above.wide_pua.view_of(), 0u64, 1u64, true, true)
         }
     }
+    km_dedup_want_glyphs(mut out)
 }
 
 /// How far down the lines are drawn: the app's shift, at most one cell, and none without a line above.
